@@ -101,7 +101,6 @@ volume = "UNIXNU"
 loader = "firmware"
 title = "macOS 27.3 (shennong)"
 size_mib = 200
-panic_screen = true
 kernel_args = ["-v", "vc-text=1", "uefi-watchdog=1", "autoreset=180", "usb-console=1"]
 
 [payload.adt]

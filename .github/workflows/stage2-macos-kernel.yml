@@ -3,6 +3,14 @@ name: Stage 2a macOS 27.3 Kernel & Payload (shennong)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner pool (switch to macos-26-intel if macos-26 arm64 is congested)"
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -12,12 +20,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   OS_PROFILE: macos-27.3-26C5035r
 
 jobs:
   kernel-and-payload:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -25,16 +32,27 @@ jobs:
           path: device
           persist-credentials: false
 
-      - name: Check out pinned UniXNU & uefi-sheng (for panic font/tools)
+      - name: Select Xcode 26 toolchain
+        run: |
+          set -euo pipefail
+          uname -a
+          ls -d /Applications/Xcode*.app || true
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            APP=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+            DEV="$APP/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEV" xcodebuild -version
+
+      - name: Check out pinned UniXNU
         run: |
           set -euo pipefail
           UNIXNU_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml","rb"))["unixnu"]["commit"])')
-          UEFI_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml","rb"))["uefi"]["commit"])')
           git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
           git -C UniXNU checkout "$UNIXNU_COMMIT"
           git -C UniXNU submodule update --init --recursive --depth 1
-          git clone --filter=blob:none https://github.com/UniXNU/uefi-sheng.git uefi-sheng
-          git -C uefi-sheng checkout "$UEFI_COMMIT"
 
       - name: Patch ArmCpu for SM8650 SMP counters & USB console hooks
         run: |
@@ -48,7 +66,6 @@ jobs:
       - name: Install macOS build tools & age
         env:
           AGE_VERSION: 1.4.0
-          AGE_SHA256: 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
         run: |
           set -euo pipefail
           brew install dtc llvm lld cmake mtools ninja
@@ -56,9 +73,22 @@ jobs:
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
-          archive=age-v${AGE_VERSION}-darwin-arm64.tar.gz
+          case "$(uname -m)" in
+            arm64)
+              archive="age-v${AGE_VERSION}-darwin-arm64.tar.gz"
+              sha="4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"
+              ;;
+            x86_64)
+              archive="age-v${AGE_VERSION}-darwin-amd64.tar.gz"
+              sha="1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade"
+              ;;
+            *)
+              echo "Unsupported arch: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
           curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/$archive"
-          echo "$AGE_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c
+          echo "$sha  $RUNNER_TEMP/$archive" | shasum -a 256 -c
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/age/age" --version
@@ -67,17 +97,14 @@ jobs:
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
         run: |
           set -euo pipefail
           ./unixnu defconfig shennong_macos_defconfig -D ../device --os "$OS_PROFILE"
           ./unixnu fetch -D ../device --os "$OS_PROFILE"
           ./unixnu build kernel -D ../device --os "$OS_PROFILE"
 
-      - name: Build Stage 2a RAM payload (sealed + DBKLZMA1 compact FAT)
+      - name: Build Stage 2a RAM payload (DBKLZMA1 compact FAT)
         working-directory: UniXNU
-        env:
-          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
         run: |
           set -euo pipefail
           work=$(./unixnu status --json -D ../device --os "$OS_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')
@@ -88,26 +115,30 @@ jobs:
           ./unixnu build payload -D ../device --os "$OS_PROFILE" \
             --trust-cache ../out/stage2a/trustcache.bin \
             --unique-chip-id 0x0000140000000001
-          # Compress sealed EFI/UniXNU/Payloads/kernel.macho with DBKLZMA1 and repack a compact 48 MiB FAT volume
-          STAGE_DIR="$work/payload/stage"
-          ls -lh "$STAGE_DIR/EFI/UniXNU" "$STAGE_DIR/EFI/UniXNU/Payloads"
+          EXTRACT_DIR="$RUNNER_TEMP/payload-efi"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$work/payload/payload.img" -s ::/EFI "$EXTRACT_DIR/"
+          ls -lh "$EXTRACT_DIR/EFI/UniXNU" "$EXTRACT_DIR/EFI/UniXNU/Payloads"
           python3 ../device/scripts/pack-kernel.py \
-            "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.macho" \
-            "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.lzma"
-          mv "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.lzma" "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.macho"
+            "$EXTRACT_DIR/EFI/UniXNU/Payloads/kernel.macho" \
+            ../out/stage2a/kernel.lzma
+          cp ../out/stage2a/kernel.lzma "$EXTRACT_DIR/EFI/UniXNU/Payloads/kernel.macho"
+          CONTENT_BYTES=$(python3 -c 'import pathlib,sys; print(sum(p.stat().st_size for p in pathlib.Path(sys.argv[1]).rglob("*") if p.is_file()))' "$EXTRACT_DIR")
+          COMPACT_MIB=$(python3 -c 'import sys; b=int(sys.argv[1]); print(max(48, (b >> 20) + 16))' "$CONTENT_BYTES")
+          echo "Compact FAT payload: content=$CONTENT_BYTES bytes -> ${COMPACT_MIB} MiB"
           COMPACT="../out/stage2a/payload-lzma.img"
-          python3 -c 'import sys; open(sys.argv[1], "wb").truncate(48 * 1024 * 1024)' "$COMPACT"
-          mformat -i "$COMPACT" -F -v UNIXNU ::
-          MTOOLS_SKIP_CHECK=1 mcopy -i "$COMPACT" -s -m "$STAGE_DIR/EFI" ::/
-          mdir -i "$COMPACT" ::/EFI/UniXNU ::/EFI/UniXNU/Payloads
+          MTOOLS_SKIP_CHECK=1 TZ=UTC mformat -C -F -T $((COMPACT_MIB * 2048)) -v UNIXNU -N 53484e47 -i "$COMPACT" ::
+          MTOOLS_SKIP_CHECK=1 TZ=UTC mcopy -i "$COMPACT" -s -Q -m "$EXTRACT_DIR/EFI" ::/
+          MTOOLS_SKIP_CHECK=1 mdir -i "$COMPACT" ::/EFI/UniXNU ::/EFI/UniXNU/Payloads
           cp "$work/kernel/kernel.macho" ../out/stage2a/kernel.macho
           cp "$work/kernel/kernel.json" ../out/stage2a/kernel.json
           cd ../out/stage2a
-          shasum -a 256 payload-lzma.img kernel.macho kernel.json
-          for f in payload-lzma.img kernel.macho kernel.json; do
+          shasum -a 256 payload-lzma.img kernel.lzma kernel.macho kernel.json
+          for f in payload-lzma.img kernel.lzma kernel.macho kernel.json; do
             age -R "$GITHUB_WORKSPACE/device/.github/age-recipients" -o "$f.age" "$f"
           done
-          shasum -a 256 payload-lzma.img.age kernel.macho.age kernel.json.age > SHA256SUMS
+          shasum -a 256 payload-lzma.img.age kernel.lzma.age kernel.macho.age kernel.json.age > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload build logs
@@ -127,6 +158,7 @@ jobs:
           if-no-files-found: error
           path: |
             out/stage2a/payload-lzma.img.age
+            out/stage2a/kernel.lzma.age
             out/stage2a/kernel.macho.age
             out/stage2a/kernel.json.age
             out/stage2a/SHA256SUMS
