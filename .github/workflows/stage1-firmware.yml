@@ -76,7 +76,8 @@ jobs:
           for tool in clang lld-link llvm-lib llvm-rc llvm-objcopy llvm-nm; do
             ln -sf "$(command -v "$tool")" "$GITHUB_WORKSPACE/clang-bin/$tool"
           done
-          export CLANG_BIN="$GITHUB_WORKSPACE/clang-bin"
+          export CLANG_BIN="$GITHUB_WORKSPACE/clang-bin/"
+          export PATH="$GITHUB_WORKSPACE/clang-bin:$PATH"
           export UNIXNU_EDK2="$GITHUB_WORKSPACE/uefi-sheng/Mu_Basecore"
           printf '[[source]]\nkind = "refer"\nname = "edk2"\nlocal = "%s"\n' "$UNIXNU_EDK2" > "$GITHUB_WORKSPACE/device/local.toml"
           cd UniXNU
