@@ -1,0 +1,18 @@
+# Local caches, build outputs, backups, private keys, and proprietary binaries
+# NEVER commit Apple firmware, OEM binaries, backups, or device-unique identifiers.
+.cache/
+out/
+build/
+local.toml
+*.dtb
+*.img
+*.fd
+*.bin
+*.dbr
+*.ipsw
+*.key
+*.pem
+*.age
+__pycache__/
+*.pyc
+.DS_Store

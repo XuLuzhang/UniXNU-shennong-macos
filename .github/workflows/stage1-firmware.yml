@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Stage 1 UEFI Firmware (shennong)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "firmware/**"
+      - "board.toml"
+      - "upstream.toml"
+      - "feeds.toml"
+      - "configs/shennong_macos_defconfig"
+      - ".github/workflows/stage1-firmware.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage1-firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  uefi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Install EDK2 / LLVM build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm build-essential uuid-dev nasm iasl \
+            device-tree-compiler mtools python3-venv git rsync
+          clang --version | head -n 1
+          lld-link --version
+
+      - name: Check out pinned UniXNU & uefi-sheng
+        run: |
+          set -euo pipefail
+          UNIXNU_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml","rb"))["unixnu"]["commit"])')
+          UEFI_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml","rb"))["uefi"]["commit"])')
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout "$UNIXNU_COMMIT"
+          git -C UniXNU submodule update --init --recursive --depth 1
+          git clone --filter=blob:none https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          git -C uefi-sheng checkout "$UEFI_COMMIT"
+          git -C uefi-sheng submodule update --init --recursive --depth 1 \
+            Mu_Basecore Common/Mu Common/Mu_OEM_Sample Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
+
+      - name: Overlay ShennongPkg and patch DarwinBoot
+        run: |
+          set -euo pipefail
+          cp -r device/firmware/overlay/* uefi-sheng/
+          mkdir -p out/firmware
+          git clone -q --no-checkout UniXNU/drivers/DarwinBoot out/DarwinBoot
+          DB_COMMIT=$(git -C UniXNU rev-parse HEAD:drivers/DarwinBoot)
+          git -C out/DarwinBoot checkout -q --detach "$DB_COMMIT"
+          for p in device/firmware/patches/*.patch; do
+            git -C out/DarwinBoot apply --check "$GITHUB_WORKSPACE/$p"
+            git -C out/DarwinBoot apply "$GITHUB_WORKSPACE/$p"
+            echo "Applied $p"
+          done
+
+      - name: Build ShennongPkg UEFI FD & BootShim
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/clang-bin"
+          for tool in clang lld-link llvm-lib llvm-rc llvm-objcopy llvm-nm; do
+            ln -sf "$(command -v "$tool")" "$GITHUB_WORKSPACE/clang-bin/$tool"
+          done
+          export CLANG_BIN="$GITHUB_WORKSPACE/clang-bin"
+          cd UniXNU
+          ./unixnu defconfig shennong_macos_defconfig -D ../device --os macos-27.3-26C5035r
+          ./unixnu fetch sm8650 XnuPrelink -D ../device --os macos-27.3-26C5035r
+          ./unixnu build firmware \
+            --uefi "$GITHUB_WORKSPACE/uefi-sheng" \
+            --edk2 "$GITHUB_WORKSPACE/uefi-sheng/Mu_Basecore" \
+            --clang-bin "$CLANG_BIN" \
+            --local-module "DarwinBoot=$GITHUB_WORKSPACE/out/DarwinBoot" \
+            --target DEBUG \
+            -D ../device --os macos-27.3-26C5035r
+          FD="$GITHUB_WORKSPACE/uefi-sheng/Build/shennongPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd"
+          cp "$FD" "$GITHUB_WORKSPACE/out/firmware/SILICIUM_UEFI.fd"
+          python3 - "$GITHUB_WORKSPACE/device/firmware" "$GITHUB_WORKSPACE/out/firmware/BootShim.bin" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from unixnu.bootimg import compile_shim
+          shim = compile_shim(Path(sys.argv[1]), 0xA7100000, 0x300000, True, Path('/tmp'))
+          Path(sys.argv[2]).write_bytes(shim)
+          print(f'BootShim.bin: {len(shim)} bytes')
+          PY
+          cd "$GITHUB_WORKSPACE/out/firmware"
+          sha256sum SILICIUM_UEFI.fd BootShim.bin > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload Stage 1 open-source UEFI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: shennong-stage1-uefi-${{ github.sha }}
+          retention-days: 14
+          path: |
+            out/firmware/SILICIUM_UEFI.fd
+            out/firmware/BootShim.bin
+            out/firmware/SHA256SUMS

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = shennongPkg
+  PACKAGE_GUID                   = 9C4D8E21-7B3A-4F11-A912-30E85477C210
+  PACKAGE_VERSION                = 0.1
+
+[Includes]
+  Include
+
+[LibraryClasses]
+  DeadManLib|Include/Library/DeadManLib.h
+
+[Guids]
+  gShennongPkgTokenSpaceGuid = { 0x6A2F1C88, 0x9104, 0x4E2D, { 0x8F, 0x33, 0xB1, 0x50, 0x29, 0x44, 0xA7, 0x19 } }
+  gShennongDeadManSecHobGuid = { 0x7E1B94C2, 0x30A5, 0x47BC, { 0xA2, 0x18, 0xD4, 0x61, 0x80, 0x3E, 0x55, 0x9B } }
+
+[PcdsFixedAtBuild]
+  gShennongPkgTokenSpaceGuid.PcdDeadManTimeoutMs|30000|UINT32|0x00000001
+  gShennongPkgTokenSpaceGuid.PcdDeadManBudgetSeconds|180|UINT32|0x00000002
+  gShennongPkgTokenSpaceGuid.PcdDeadManBiteProbe|FALSE|BOOLEAN|0x00000003

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShennongDeadManDxe
+  FILE_GUID                      = C73557F3-33D7-453C-8155-054A647EAEE3
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = ShennongDeadManDxeEntry
+
+[Sources]
+  ShennongDeadManDxe.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  shennongPkg/shennong.dec
+
+[LibraryClasses]
+  ArmGenericTimerCounterLib
+  ArmLib
+  ArmMonitorLib
+  BaseLib
+  DeadManLib
+  DebugLib
+  HobLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gShennongDeadManSecHobGuid
+
+[FixedPcd]
+  gShennongPkgTokenSpaceGuid.PcdDeadManBiteProbe
+  gShennongPkgTokenSpaceGuid.PcdDeadManBudgetSeconds
+  gShennongPkgTokenSpaceGuid.PcdDeadManTimeoutMs
+
+[Depex]
+  gEfiTimerArchProtocolGuid
