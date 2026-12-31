@@ -1,0 +1,21 @@
+diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -57,6 +57,17 @@ machine_read_ccsidr(void)
+ {
+ 	uint64_t ccsidr;
+ 	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
++	/*
++	 * Changed by UniXNU-tb321fu on 2026-12-24: with FEAT_CCIDX the register holds the sets in bits 55:32 and the ways
++	 * in 23:3. Give the callers the older layout, sets in 27:13 and ways in 12:3, which fits every cache of SM8650.
++	 */
++	uint64_t mmfr2;
++	__asm__ volatile ("mrs	%0, S3_0_C0_C7_2"  : "=r" (mmfr2));
++	if ((mmfr2 >> 20) & 0xf) {
++		uint64_t sets = (ccsidr >> 32) & 0xffffff, ways = (ccsidr >> 3) & 0x1fffff;
++
++		ccsidr = (ccsidr & 7) | ((ways > 0x3ff ? 0x3ff : ways) << 3) | ((sets > 0x7fff ? 0x7fff : sets) << 13);
++	}
+ 
+ 	return (uint32_t)ccsidr;
+ }

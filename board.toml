@@ -26,7 +26,21 @@ include = [
 [kernel]
 defconfig = "shennong_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "os:configs/macos.config"]
-patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series"]
+patch_series = [
+  "arch:patches/xnu/series",
+  "device:patches/xnu-12377/soc-series",
+  "os:patches/xnu/series",
+  "device:patches/xnu-12377/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:AppleKeyStoreState",
+  "component:SoftwareAES",
+]
 
 [package]
 boot_partition_bytes = 100663296
@@ -86,15 +100,15 @@ lba_bytes = 4096
 volume = "UNIXNU"
 loader = "firmware"
 title = "macOS 27.3 (shennong)"
-size_mib = 72
-kernel_args = ["vc-text=1", "uefi-watchdog=1", "autoreset=2400", "usb-console=1"]
+size_mib = 200
+panic_screen = true
+kernel_args = ["-v", "vc-text=1", "uefi-watchdog=1", "autoreset=180", "usb-console=1"]
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x328000000"
+owned_memory_size = "0x200000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 12
-unique_chip_id = "required"
 packed_data_ramdisk = true
 persistent_data = false
 

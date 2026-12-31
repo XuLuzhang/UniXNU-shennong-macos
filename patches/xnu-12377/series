@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+sheng-kernel-stack-shift.patch
+tb321fu-uefi-watchdog.patch
+tb321fu-prelink-text-hint.patch
+tb321fu-usb-console.patch
+tb321fu-cpu-start-ttep.patch
+sheng-user-va-47bit.patch
+tb321fu-user-va-width.patch
+tb321fu-strip-dev-sanitizers.patch
+tb321fu-arm64-inner-shareable.patch
+tb321fu-lse-atomics.patch
+tb321fu-4k-bootstrap.patch
+tb321fu-ccidx-cache-sizes.patch
+tb321fu-arm-crypto-isar0.patch
+tb321fu-skip-wfi-cache-flush.patch

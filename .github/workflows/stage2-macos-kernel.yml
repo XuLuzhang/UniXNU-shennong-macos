@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Stage 2a macOS 27.3 Kernel & Payload (shennong)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage2a-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  OS_PROFILE: macos-27.3-26C5035r
+
+jobs:
+  kernel-and-payload:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU & uefi-sheng (for panic font/tools)
+        run: |
+          set -euo pipefail
+          UNIXNU_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml","rb"))["unixnu"]["commit"])')
+          UEFI_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("device/upstream.toml","rb"))["uefi"]["commit"])')
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          git -C UniXNU checkout "$UNIXNU_COMMIT"
+          git -C UniXNU submodule update --init --recursive --depth 1
+          git clone --filter=blob:none https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          git -C uefi-sheng checkout "$UEFI_COMMIT"
+
+      - name: Patch ArmCpu for SM8650 SMP counters & USB console hooks
+        run: |
+          set -euo pipefail
+          for p in device/patches/armcpu/*.patch; do
+            git -C UniXNU/drivers/ArmCpu apply --check "$GITHUB_WORKSPACE/$p"
+            git -C UniXNU/drivers/ArmCpu apply "$GITHUB_WORKSPACE/$p"
+            echo "Applied $p"
+          done
+
+      - name: Install macOS build tools & age
+        env:
+          AGE_VERSION: 1.4.0
+          AGE_SHA256: 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld cmake mtools ninja
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          archive=age-v${AGE_VERSION}-darwin-arm64.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/$archive"
+          echo "$AGE_SHA256  $RUNNER_TEMP/$archive" | shasum -a 256 -c
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/age/age" --version
+
+      - name: Fetch UniXNU sources & build macOS 27.3 XNU kernel
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig shennong_macos_defconfig -D ../device --os "$OS_PROFILE"
+          ./unixnu fetch -D ../device --os "$OS_PROFILE"
+          ./unixnu build kernel -D ../device --os "$OS_PROFILE"
+
+      - name: Build Stage 2a RAM payload (sealed + DBKLZMA1 compact FAT)
+        working-directory: UniXNU
+        env:
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+        run: |
+          set -euo pipefail
+          work=$(./unixnu status --json -D ../device --os "$OS_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')
+          mkdir -p ../out/stage2a
+          ./unixnu ipsw fetch StaticTrustCache Cryptex1,SystemTrustCache Cryptex1,AppTrustCache -D ../device --os "$OS_PROFILE" \
+            | grep -v '^== ' > ../out/stage2a/tc-members.txt
+          tr '\n' '\0' < ../out/stage2a/tc-members.txt | xargs -0 python3 scripts/bundle-ipsw-trust.py ../out/stage2a/trustcache.bin
+          ./unixnu build payload -D ../device --os "$OS_PROFILE" \
+            --trust-cache ../out/stage2a/trustcache.bin \
+            --unique-chip-id 0x0000140000000001
+          # Compress sealed EFI/UniXNU/Payloads/kernel.macho with DBKLZMA1 and repack a compact 48 MiB FAT volume
+          STAGE_DIR="$work/payload/stage"
+          ls -lh "$STAGE_DIR/EFI/UniXNU" "$STAGE_DIR/EFI/UniXNU/Payloads"
+          python3 ../device/scripts/pack-kernel.py \
+            "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.macho" \
+            "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.lzma"
+          mv "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.lzma" "$STAGE_DIR/EFI/UniXNU/Payloads/kernel.macho"
+          COMPACT="../out/stage2a/payload-lzma.img"
+          python3 -c 'import sys; open(sys.argv[1], "wb").truncate(48 * 1024 * 1024)' "$COMPACT"
+          mformat -i "$COMPACT" -F -v UNIXNU ::
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$COMPACT" -s -m "$STAGE_DIR/EFI" ::/
+          mdir -i "$COMPACT" ::/EFI/UniXNU ::/EFI/UniXNU/Payloads
+          cp "$work/kernel/kernel.macho" ../out/stage2a/kernel.macho
+          cp "$work/kernel/kernel.json" ../out/stage2a/kernel.json
+          cd ../out/stage2a
+          shasum -a 256 payload-lzma.img kernel.macho kernel.json
+          for f in payload-lzma.img kernel.macho kernel.json; do
+            age -R "$GITHUB_WORKSPACE/device/.github/age-recipients" -o "$f.age" "$f"
+          done
+          shasum -a 256 payload-lzma.img.age kernel.macho.age kernel.json.age > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shennong-stage2a-logs-${{ github.sha }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: UniXNU/out/shennong/*/*/logs/
+
+      - name: Upload age-encrypted Stage 2a artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: shennong-stage2a-macos-${{ github.sha }}
+          retention-days: 5
+          if-no-files-found: error
+          path: |
+            out/stage2a/payload-lzma.img.age
+            out/stage2a/kernel.macho.age
+            out/stage2a/kernel.json.age
+            out/stage2a/SHA256SUMS
