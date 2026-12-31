@@ -66,13 +66,25 @@ jobs:
       - name: Install macOS build tools & age
         env:
           AGE_VERSION: 1.4.0
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
-          brew install dtc llvm lld cmake mtools ninja
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
+          pkgs=()
+          command -v dtc >/dev/null || pkgs+=(dtc)
+          command -v mformat >/dev/null || pkgs+=(mtools)
+          command -v cmake >/dev/null || pkgs+=(cmake)
+          command -v ninja >/dev/null || pkgs+=(ninja)
+          command -v unifdef >/dev/null || pkgs+=(unifdef)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            echo "Installing missing lightweight tools: ${pkgs[*]}"
+            brew install "${pkgs[@]}"
+          fi
+          if ! command -v unifdef >/dev/null && brew --prefix unifdef >/dev/null 2>&1; then
+            export PATH="$(brew --prefix unifdef)/bin:$PATH"
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          which dtc mformat mcopy cmake ninja unifdef
           case "$(uname -m)" in
             arm64)
               archive="age-v${AGE_VERSION}-darwin-arm64.tar.gz"
