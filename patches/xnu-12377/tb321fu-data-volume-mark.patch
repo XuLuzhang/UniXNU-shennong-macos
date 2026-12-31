@@ -1,0 +1,22 @@
+Marks the owner Data mount as the Data volume of the root volume group (MNT_EXT_ROOT_DATA_VOL in statfs), as APFS does for a volume in
+the system volume's group, and hides it from the Finder. CoreServices then names its files by their firmlink paths: apps run from
+/Applications, not /System/Volumes/Data/Applications.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 5de4a2c..58d139e 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9716,6 +9716,14 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	if (!error) {
++		/*
++		 * APFS marks the Data volume of the root's own volume group so. Without the mark the frameworks give files in it paths below
++		 * /System/Volumes/Data, and apps that must be in /Applications (VPNs with system extensions) believe they are not.
++		 */
++		vfs_setmntsystemdata(data_mount);
++		vfs_setflags(data_mount, MNT_DONTBROWSE);
++	}
+ 	if (!error) error = native_owner_data_firmlinks(vfs_context_current());
+ 	if (!error) native_owner_data_stage = 5;
+ 	if (!error) {

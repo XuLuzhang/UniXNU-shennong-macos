@@ -1,0 +1,15 @@
+Leaves CONFIG_ENFORCE_LIBRARY_VALIDATION off, as Apple's macOS kernels do (vm.cs_library_validation reads 0 on a Mac). The machine
+configuration comes from an embedded one, which has it on for every process: programs signed ad hoc, such as Homebrew's or Python's,
+could then not load their own libraries and plug-ins. Programs that ask for library validation still get it.
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -69,7 +69,7 @@
+ #else
+ #  PARAVIRT_BASE =  [ ]
+ #endif
+-#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats config_arm_pfz phys_write_acct config_service_port_info PARAVIRT_BASE ]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_io_compression_stats config_arm_pfz phys_write_acct config_service_port_info PARAVIRT_BASE ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_skip_precise_user_kernel_time config_io_accounting config_task_suspend_stats ]
+ #  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug config_task_suspend_stats ]

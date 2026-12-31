@@ -1,0 +1,170 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index af2f933..62fcfbe 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -1239,6 +1239,7 @@ struct StoreGeometry {
+ };
+ StoreGeometry gStoreGeometry;
+ uint64_t gStoreRegionFirst, gStoreRegionBlocks;
++uint64_t gExtensionFirst, gExtensionLast, gExtraRegionFirst, gExtraRegionBlocks;   // unixnu_ext, and the part of it Data uses
+ // The diagnostic log (sheng-log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
+ constexpr uint64_t kLogReserveBlocks = 8192;
+ // The log's export region: the 256 MiB just below the log window (the render server's pipeline caches, kits/sheng BootLog.c). It is
+@@ -1338,6 +1339,51 @@ extern "C" int native_ufs_store_sync (void)
+   return storeMode () == 2 && gStoreRegionBlocks && hostSyncCache () == kIOReturnSuccess;
+ }
+ 
++// The Data store's second window (RamBlock's DataExtension.h): the first `blocks` blocks of the partition unixnu_ext.
++extern "C" int native_ufs_store_extra_open (uint64_t blocks, uint64_t *firstLba, const char **why)
++{
++  const char *reason = "";
++  if (!gStoreRegionBlocks) reason = "the store is not open";
++  else if (gExtraRegionBlocks) reason = "the extension is already open";
++  else if (!gExtensionLast) reason = "no unixnu_ext partition";
++  else if (!blocks || blocks > gExtensionLast - gExtensionFirst + 1) reason = "unixnu_ext is too small";
++  else if (storeMode () == 2 && !hostExtraOpen (gExtensionFirst, blocks)) reason = "extension window refused";
++  else {
++    gExtraRegionFirst = gExtensionFirst;
++    gExtraRegionBlocks = blocks;
++    if (firstLba) *firstLba = gExtensionFirst;
++  }
++  if (why) *why = reason;
++  return !reason[0];
++}
++
++extern "C" int native_ufs_store_extra_read (uint64_t rel, uint32_t blocks, void *dst)
++{
++  if (!gExtraRegionBlocks || !dst || !blocks || rel >= gExtraRegionBlocks || blocks > gExtraRegionBlocks - rel) return 0;
++  while (blocks) {
++    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
++    if (hostRead4k (0, gExtraRegionFirst + rel, chunk, dst) != kIOReturnSuccess) return 0;
++    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
++    rel += chunk;
++    blocks -= chunk;
++  }
++  return 1;
++}
++
++extern "C" int native_ufs_store_extra_write (uint64_t rel, uint32_t blocks, const void *src)
++{
++  if (storeMode () != 2 || !gExtraRegionBlocks || !src || !blocks || rel >= gExtraRegionBlocks ||
++      blocks > gExtraRegionBlocks - rel) return 0;
++  while (blocks) {
++    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
++    if (hostWrite4k (0, gExtraRegionFirst + rel, chunk, src, true) != kIOReturnSuccess) return 0;
++    src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
++    rel += chunk;
++    blocks -= chunk;
++  }
++  return 1;
++}
++
+ // ---- Read-only access to other partitions, by GPT name ------------------------------------------------------------
+ // The firmware the board's own boot stages left on the modem partition is read from there (the audio DSP's images), so it never has to be
+ // part of the boot image. Nothing here writes: only reads of 4096-byte blocks of the LUN the name was found on.
+@@ -2282,6 +2328,8 @@ bool NativeUfs::startRoot (IOService *provider)
+   }
+   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
+                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
++  gExtensionFirst = layout->extensionFirst;
++  gExtensionLast = layout->extensionLast;
+   gRootObjects = layout->objects;
+   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
+   gRootObjectBase = layout->userdataFirst * 4096ULL;
+diff --git a/RootCommands.h b/RootCommands.h
+index 2cebfac..db8a2a6 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -273,9 +273,36 @@ static bool hostLogOpen (uint64_t first, uint64_t blocks)
+   return true;
+ }
+ 
++// The Data store's second window: all or part of the partition unixnu_ext, which holds nothing else.
++static bool gExtraOpen = false;
++static uint64_t gExtraFirst = 0, gExtraBlocks = 0;
++
++static bool hostExtraWindow (uint64_t lba, uint32_t blocks)
++{
++  return gExtraOpen && lba >= gExtraFirst && lba - gExtraFirst < gExtraBlocks && blocks <= gExtraBlocks - (lba - gExtraFirst);
++}
++
++static bool hostLock (void);
++
++[[maybe_unused]] static bool hostExtraOpen (uint64_t first, uint64_t blocks)
++{
++  if (!hostLock ()) return false;
++  const bool refused = gExtraOpen || !gStoreOpen || !blocks || first > 0xffffffffULL || blocks > 0xffffffffULL - first ||
++                       (first < gStoreFirst + gStoreBlocks && gStoreFirst < first + blocks) ||
++                       (gLogOpen && first < gLogFirst + gLogBlocks && gLogFirst < first + blocks);
++  if (!refused) {
++    gExtraFirst = first;
++    gExtraBlocks = blocks;
++    gExtraOpen = true;
++  }
++  IOLockUnlock (gHost.lock);
++  return !refused;
++}
++
+ static bool hostInWindow (uint64_t lba, uint32_t blocks)
+ {
+   if (gStoreOpen && lba >= gStoreFirst && lba - gStoreFirst < gStoreBlocks && blocks <= gStoreBlocks - (lba - gStoreFirst)) return true;
++  if (hostExtraWindow (lba, blocks)) return true;
+   return gLogOpen && lba >= gLogFirst && lba - gLogFirst < gLogBlocks && blocks <= gLogBlocks - (lba - gLogFirst);
+ }
+ 
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..564a98a 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -22,6 +22,7 @@ struct RootLayout {
+   uint32_t magic0, magic1;                // first 8 bytes of the partition's first block
+   uint32_t ext4Magic;                     // 16 bits at byte 1080 of the partition (0xef53 on Linux ext4)
+   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
++  uint64_t extensionFirst, extensionLast; // the partition unixnu_ext (more room for Data), both 0 without one
+ };
+ 
+ static uint8_t gScratch[kDataMax];
+@@ -138,6 +139,18 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+       layout->userdataLast = le64 (entry + 40);
+       found = true;
+     }
++    static const char extension[] = "unixnu_ext";
++    bool isExtension = true;
++    for (unsigned c = 0; c < sizeof (extension); c++)
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (extension[c]) || entry[57 + 2 * c] != 0) isExtension = false;
++    if (isExtension) {
++      if (layout->extensionLast) {
++        *why = "duplicate unixnu_ext partition";
++        return false;
++      }
++      layout->extensionFirst = entryFirst;
++      layout->extensionLast = entryLast;
++    }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+     *why = "no userdata partition";
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..c94bc4d 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -105,6 +105,20 @@ int main(int argc,char **argv) {
+   expect([&]{put32(manifest+8,2);put32(manifest+12,3);object(2,"OS",40960,4096);},true,5);        // name taken
+   expect([&]{put32(manifest+8,2);put32(manifest+12,9);},true,2);
+   expect([&]{put32(manifest+8,2);put32(manifest+12,3);object(2,"OS.vroot",40960,4096);put32(manifest+24+256+48,512);},true,7);
++  {
++    // The Data store's extension: taken by its exact name, reported, never twice, and inside the usable range as every partition.
++    auto extend=[](unsigned slot,const char *name,uint64_t first,uint64_t last){
++      uint8_t *e=entries+slot*128;memset(e,0,128);e[0]=1;e[16]=uint8_t(slot+2);put64(e+32,first);put64(e+40,last);
++      for(unsigned i=0;name[i];++i)e[56+2*i]=uint8_t(name[i]);
++    };
++    fixture();put64(entries+40,300);extend(1,"unixnu_ext",301,400);extend(2,"unixnu_ex",401,410);extend(3,"unixnu_ext2",411,420);checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.extensionFirst==301 && layout.extensionLast==400);
++    fixture();checksums();assert(findRootLayout(&layout,&why) && !layout.extensionFirst && !layout.extensionLast);
++    expect([&]{put64(entries+40,300);extend(1,"unixnu_ext",301,400);extend(2,"unixnu_ext",401,410);},false,0);
++    expect([&]{put64(entries+40,300);extend(1,"unixnu_ext",301,507);},false,0);
++    expect([&]{put64(entries+40,300);extend(1,"unixnu_ext",300,400);},false,0);
++  }
+   // Bounded mutation pass checks parser memory safety, not semantic correctness.
+   for(unsigned i=0;i<2048;++i) {
+     fixture(); unsigned at=(i*313)%4064;manifest[at]^=uint8_t(1+(i%255));checksums();

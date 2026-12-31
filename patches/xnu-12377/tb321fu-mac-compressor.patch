@@ -1,0 +1,398 @@
+SPDX-License-Identifier: APSL-2.0
+The memory compressor of a Mac: 4 times the memory, 32 swap files, in the unused addresses below the low globals; when it fills only the largest process is killed.
+
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -269,6 +269,19 @@
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ #define VM_MAX_KERNEL_ADDRESS   ((vm_address_t) 0xfffffffbffffffffULL)
+ 
++/*
++ * TB321FU: a macOS userspace expects the memory compressor of a Mac, a pool of several times the memory with
++ * most of it swapped out. Its addresses do not fit next to the heap on this layout, but the 64 GB below the low
++ * globals are reserved here and used only at their ends: the compressor takes the 4th to the 56th. Above it lies
++ * the aperture of the memory outside the managed span (arm_vm_init.c, which checks that they stay apart). Nothing in
++ * the compressor's map is reached through a packed pointer (those start at the low globals).
++ */
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && \
++	!defined(KERNEL_INTEGRITY_KTRR) && !defined(KERNEL_INTEGRITY_CTRR) && !defined(KERNEL_INTEGRITY_PV_CTRR)
++#define VM_COMPRESSOR_LOW_START (VM_MIN_KERNEL_ADDRESS + GiB(4))
++#define VM_COMPRESSOR_LOW_SIZE  GiB(52)
++#endif
++
+ #endif // ARM_LARGE_MEMORY
+ 
+ #else // !XNU_KERNEL_PRIVATE
+
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2750,9 +2750,21 @@
+ 		 * page table pages as the heap.
+ 		 */
+ 		*startp = VM_MIN_KERNEL_ADDRESS;
++#ifdef VM_COMPRESSOR_LOW_SIZE
++		/* The middle is kept for the compressor (kmem_init). */
++		*size = VM_COMPRESSOR_LOW_START - *startp;
++#else
++		*size = LOW_GLOBAL_BASE_ADDRESS - *startp;
++#endif
++		ret = TRUE;
++	}
++#ifdef VM_COMPRESSOR_LOW_SIZE
++	if (region_select == 4) {
++		*startp = VM_COMPRESSOR_LOW_START + VM_COMPRESSOR_LOW_SIZE;
+ 		*size = LOW_GLOBAL_BASE_ADDRESS - *startp;
+ 		ret = TRUE;
+ 	}
++#endif
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ 	return ret;
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2306,6 +2306,11 @@
+ 		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);
+ 		}
++#ifdef VM_COMPRESSOR_LOW_SIZE
++		if (arm_vm_outside_va < VM_COMPRESSOR_LOW_START + VM_COMPRESSOR_LOW_SIZE) {
++			panic("%s: the memory outside the span reaches the compressor's addresses", __func__);
++		}
++#endif
+ 	}
+ #endif // ARM_LARGE_MEMORY
+ #endif
+
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3383,6 +3383,17 @@
+ 
+ 			region_select++;
+ 		}
++#ifdef VM_COMPRESSOR_LOW_SIZE
++		/* Held by an entry vm_compressor_init replaces with the compressor's map: not permanent, and of its size. */
++		map_addr = VM_COMPRESSOR_LOW_START;
++		kr = vm_map_enter(kernel_map, &map_addr, VM_COMPRESSOR_LOW_SIZE, (vm_map_offset_t) 0,
++		    VM_MAP_KERNEL_FLAGS_FIXED(.vmkf_no_soft_limit = true),
++		    VM_OBJECT_NULL, (vm_object_offset_t) 0, FALSE, VM_PROT_NONE, VM_PROT_NONE,
++		    VM_INHERIT_DEFAULT);
++		if (kr != KERN_SUCCESS) {
++			panic("kmem_init: no room for the compressor at 0x%llx, error 0x%x", (uint64_t) VM_COMPRESSOR_LOW_START, kr);
++		}
++#endif
+ 	}
+ #else
+ 	kernel_map = vm_map_create_options(pmap_kernel(),
+
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -114,7 +114,11 @@
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ #if CONFIG_FREEZE
++#ifdef VM_COMPRESSOR_LOW_SIZE
++bool freezer_incore_cseg_acct = FALSE; /* A Mac's sizing: one limit, on all segments, in memory or swapped out. */
++#else
+ bool freezer_incore_cseg_acct = TRUE; /* Only count incore compressed memory for jetsams. */
++#endif
+ #endif /* CONFIG_FREEZE */
+ 
+ #if POPCOUNT_THE_COMPRESSED_DATA
+@@ -717,7 +721,14 @@
+ #endif
+ 
+ static vm_map_size_t compressor_size;
++#ifdef VM_COMPRESSOR_LOW_SIZE
++static SECURITY_READ_ONLY_LATE(struct mach_vm_range) compressor_range = {
++	.min_address = VM_COMPRESSOR_LOW_START,
++	.max_address = VM_COMPRESSOR_LOW_START + VM_COMPRESSOR_LOW_SIZE,
++};
++#else
+ static SECURITY_READ_ONLY_LATE(struct mach_vm_range) compressor_range;
++#endif
+ vm_map_t compressor_map;
+ uint64_t compressor_pool_max_size;
+ uint64_t compressor_pool_size;
+@@ -833,7 +844,7 @@
+ 
+ 	/* The macOS pool (a multiple of memory, for swap) is sized for the large kernel address layout; the small
+ 	 * layout keeps the embedded sizing. */
+-#if XNU_TARGET_OS_OSX && (!defined(__arm64__) || defined(ARM_LARGE_MEMORY))
++#if XNU_TARGET_OS_OSX && (!defined(__arm64__) || defined(ARM_LARGE_MEMORY) || defined(VM_COMPRESSOR_LOW_SIZE))
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+@@ -852,6 +863,12 @@
+ 	if (compressor_pool_size > VM_COMPRESSOR_MAX_POOL_SIZE) {
+ 		compressor_pool_size = VM_COMPRESSOR_MAX_POOL_SIZE;
+ 	}
++#ifdef VM_COMPRESSOR_LOW_SIZE
++	/* Its addresses hold the pool, the array of segments (16 MB for the largest) and one more buffer. */
++	if (compressor_pool_size > VM_COMPRESSOR_LOW_SIZE - (64ULL << 20)) {
++		compressor_pool_size = VM_COMPRESSOR_LOW_SIZE - (64ULL << 20);
++	}
++#endif
+ 	if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 		compressor_pool_multiplier = 1;
+ 	} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
+@@ -965,12 +982,20 @@
+ 	c_compressed_record_sbuf_size = (vm_size_t)c_seg_allocsize + (PAGE_SIZE * 2);
+ 	compressor_size += c_compressed_record_sbuf_size;
+ #endif /* RECORD_THE_COMPRESSED_DATA */
++#ifdef VM_COMPRESSOR_LOW_SIZE
++	if (compressor_size > VM_COMPRESSOR_LOW_SIZE) {
++		panic("vm_compressor_set_size: 0x%llx do not fit", (uint64_t) compressor_size);
++	}
++	compressor_size = VM_COMPRESSOR_LOW_SIZE; /* the map replaces the whole entry kmem_init made */
++#endif
+ }
+ STARTUP(KMEM, STARTUP_RANK_FIRST, vm_compressor_set_size);
+ 
++#ifndef VM_COMPRESSOR_LOW_SIZE
+ KMEM_RANGE_REGISTER_DYNAMIC(compressor, &compressor_range, ^() {
+ 	return compressor_size;
+ });
++#endif
+ 
+ bool
+ osenvironment_is_diagnostics(void)
+
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -178,7 +178,11 @@
+  * ARM_LARGE_MEMORY): the swap budget and the compressor submap must fit this layout's kernel VA,
+  * so it keeps the limits the embedded configuration uses on the same layout.
+  */
++#ifdef VM_COMPRESSOR_LOW_SIZE
++#define VM_MAX_SWAP_FILE_NUM            32 /* the compressor has its own addresses, see vm_param.h */
++#else
+ #define VM_MAX_SWAP_FILE_NUM            5
++#endif
+ #define VM_MAX_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+ #define VM_MIN_SWAP_FILE_SWAP_ENABLED_NUM (4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)
+ #define VM_SWAP_MIN_VOLUME_CAPACITY (128ULL * (1ULL << 30))
+
+--- a/bsd/kern/kern_memorystatus_internal.h
++++ b/bsd/kern/kern_memorystatus_internal.h
+@@ -123,6 +123,7 @@
+     MEMORYSTATUS_KILL_LONG_IDLE, // Kill a long-idle process (reaper)
+     MEMORYSTATUS_NO_PAGING_SPACE, // Perform a no-paging-space-action
+     MEMORYSTATUS_PURGE_CACHES, // Purge system memory caches (e.g. corpses, deferred reclaim memory)
++    MEMORYSTATUS_KILL_LARGEST, // Kill the process with the most memory (a macOS userspace on the jetsam configuration)
+     MEMORYSTATUS_KILL_NONE,     // Do nothing
+     );
+ 
+@@ -272,6 +273,7 @@
+ /* Is the zone map almost full? */
+ bool is_reason_zone_map_exhaustion(unsigned cause);
+ 
++bool memstat_largest_is_leaving(void);
+ memorystatus_action_t memorystatus_pick_action(jetsam_state_t state,
+     uint32_t *kill_cause, bool highwater_remaining,
+     bool suspended_swappable_apps_remaining,
+
+--- a/bsd/kern/kern_memorystatus_policy.c
++++ b/bsd/kern/kern_memorystatus_policy.c
+@@ -51,7 +51,7 @@
+ #pragma mark Policy Function Declarations
+ 
+ #if CONFIG_JETSAM
+-static bool memorystatus_check_aggressive_jetsam_needed(int *jld_idle_kills);
++static bool memorystatus_check_aggressive_jetsam_needed(int *jld_idle_kills) __unused;
+ #endif /* CONFIG_JETSAM */
+ 
+ #pragma mark Memorystatus Health Check
+@@ -276,6 +276,7 @@
+ TUNABLE(uint64_t, memstat_cache_purge_backoff_ns,
+     "memorystatus_cache_purge_backoff_ns", 1 * 60 * NSEC_PER_SEC);
+ 
++__unused
+ static uint32_t
+ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
+ {
+@@ -330,6 +331,46 @@
+ 	bool is_system_healthy = memstat_check_system_health(&status);
+ 
+ #if CONFIG_JETSAM
++#if XNU_TARGET_OS_OSX
++	/*
++	 * A macOS userspace on the jetsam configuration: the policy of a Mac (the branch without CONFIG_JETSAM below).
++	 * Its processes carry no useful order to kill in: idle daemons, then agents, the Dock, WindowServer and
++	 * loginwindow all went before the process that had filled the memory. When compressor or swap are full the
++	 * process that holds the most goes, one at a time, and its memory is awaited before the next. Few pages of
++	 * files and free ones are no emergency here, the compressor swaps: idle processes go, one in a second.
++	 */
++	if (status.msh_zone_map_is_exhausted) {
++		*kill_cause = kMemorystatusKilledZoneMapExhaustion;
++		return MEMORYSTATUS_KILL_TOP_PROCESS;
++	}
++	*kill_cause = 0;
++	if (state->limit_to_low_bands) {
++		return MEMORYSTATUS_KILL_NONE;
++	}
++	if (status.msh_compressor_exhausted || status.msh_compressor_low_on_space ||
++	    status.msh_swap_exhausted || status.msh_swap_low_on_space || status.msh_pageout_starved) {
++		if (memstat_largest_is_leaving()) {
++			return MEMORYSTATUS_KILL_NONE;
++		}
++		*kill_cause = (status.msh_compressor_exhausted || status.msh_compressor_low_on_space) ? kMemorystatusKilledVMCompressorSpaceShortage :
++		    status.msh_pageout_starved ? kMemorystatusKilledVMPageoutStarvation : kMemorystatusKilledLowSwap;
++		return MEMORYSTATUS_KILL_LARGEST;
++	}
++	if ((status.msh_available_pages_below_idle || status.msh_available_pages_below_critical) && memstat_get_idle_proccnt() > 0) {
++		static uint64_t last_idle_kill;
++		uint64_t since_ns, now = mach_absolute_time();
++
++		absolutetime_to_nanoseconds(now - last_idle_kill, &since_ns);
++		if (since_ns >= NSEC_PER_SEC) {
++			last_idle_kill = now;
++			*kill_cause = kMemorystatusKilledIdleExit;
++			return MEMORYSTATUS_KILL_IDLE;
++		}
++	}
++	(void) is_system_healthy; (void) highwater_remaining; (void) jld_idle_kills;
++	(void) suspended_swappable_apps_remaining; (void) swappable_apps_remaining;
++	return MEMORYSTATUS_KILL_NONE;
++#else /* XNU_TARGET_OS_OSX */
+ 	if (status.msh_available_pages_below_soft || !is_system_healthy) {
+ 		/*
+ 		 * If swap is enabled, first check if we're running low or are out of swap space.
+@@ -433,6 +474,7 @@
+ 	 */
+ 	*kill_cause = memorystatus_pick_kill_cause(&status);
+ 	return MEMORYSTATUS_KILL_TOP_PROCESS;
++#endif /* XNU_TARGET_OS_OSX */
+ #else /* !CONFIG_JETSAM */
+ 	(void) state;
+ 	(void) jld_idle_kills;
+
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -3394,7 +3394,7 @@
+ 
+ 		vm_pageout_adjust_eq_iothrottle(&pgo_iothread_external_state, FALSE);
+ 
+-#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM
++#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM && !XNU_TARGET_OS_OSX /* a Mac takes anonymous pages instead, below */
+ 
+ #pragma unused(force_anonymous)
+ 
+
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -4843,8 +4843,92 @@
+ 	panic("No-Paging-Space Action unsupported on this platform");
+ #endif /* !CONFIG_JETSAM */
+ }
++
++/*
++ * The process killed last for being the largest: until its memory has come back (or 10 seconds have passed)
++ * nothing else is killed for the same shortage. Only the first jetsam thread comes here.
++ */
++static task_t memstat_largest_task = TASK_NULL;
++static uint64_t memstat_largest_bytes, memstat_largest_ts;
++#define MEMSTAT_LARGEST_MIN_BYTES       (64ULL << 20)
++#define MEMSTAT_LARGEST_WAIT_NS         (10 * NSEC_PER_SEC)
++
++bool
++memstat_largest_is_leaving(void)
++{
++	uint64_t waited_ns;
+ 
++	if (memstat_largest_task == TASK_NULL) {
++		return false;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - memstat_largest_ts, &waited_ns);
++	if (waited_ns < MEMSTAT_LARGEST_WAIT_NS &&
++	    get_task_phys_footprint(memstat_largest_task) > memstat_largest_bytes / 8) {
++		/* What was asked for before this kill is answered by it. */
++		os_atomic_store(&memorystatus_compressor_space_shortage, false, release);
++		os_atomic_store(&memorystatus_pageout_starved, false, release);
++		return true;
++	}
++	task_deallocate(memstat_largest_task);
++	memstat_largest_task = TASK_NULL;
++	return false;
++}
++
+ static bool
++memstat_kill_largest(jetsam_state_t state, memorystatus_kill_cause_t cause)
++{
++	unsigned int band = 0;
++	pid_t pid = 0;
++	uint64_t uniqueid = 0, bytes = 0;
++	proc_t p;
++
++	proc_list_lock();
++	for (p = memorystatus_get_first_proc_locked(&band, TRUE); p != PROC_NULL;
++	    p = memorystatus_get_next_proc_locked(&band, p, TRUE)) {
++		uint64_t footprint;
++
++		if (proc_getpid(p) <= 1 || (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) ||
++		    strcmp(p->p_comm, "WindowServer") == 0 || strcmp(p->p_comm, "loginwindow") == 0) {
++			continue;
++		}
++		footprint = get_task_phys_footprint(proc_task(p));
++		if (footprint > bytes) {
++			bytes = footprint;
++			pid = proc_getpid(p);
++			uniqueid = proc_uniqueid(p);
++		}
++	}
++	proc_list_unlock();
++
++	if (bytes < MEMSTAT_LARGEST_MIN_BYTES || (p = proc_find(pid)) == PROC_NULL) {
++		return false;
++	}
++	if (proc_uniqueid(p) != uniqueid) {
++		proc_rele(p);
++		return false;
++	}
++	task_t task = proc_task(p);
++	task_reference(task);
++	memorystatus_log("memorystatus: the largest process, %s [%d], holds %llu MB\n",
++	    proc_best_name(p), pid, bytes >> 20);
++	proc_rele(p);
++
++	if (!memorystatus_kill_specific_process(pid, cause, create_jetsam_reason(cause))) {
++		task_deallocate(task);
++		return false;
++	}
++	if (memstat_largest_task != TASK_NULL) {
++		task_deallocate(memstat_largest_task);
++	}
++	memstat_largest_task = task;
++	memstat_largest_bytes = bytes;
++	memstat_largest_ts = mach_absolute_time();
++	state->post_snapshot = true;
++	state->memory_reclaimed += bytes;
++	return true;
++}
++
++static bool
+ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memorystatus_kill_cause_t kill_cause)
+ {
+ 	bool killed = false;
+@@ -4886,6 +4970,12 @@
+ 		break;
+ 	case MEMORYSTATUS_KILL_LONG_IDLE:
+ 		killed = memstat_do_priority_kill(state, kill_cause, JETSAM_PRIORITY_IDLE, MEMSTAT_ONLY_LONG_IDLE);
++		break;
++	case MEMORYSTATUS_KILL_LARGEST:
++		killed = memstat_kill_largest(state, kill_cause);
++		if (!killed && !state->memory_reclaimed) {
++			killed = memstat_do_priority_kill(state, kill_cause, JETSAM_PRIORITY_MAX, 0);
++		}
+ 		break;
+ 	case MEMORYSTATUS_NO_PAGING_SPACE:
+ 		killed = memstat_perform_no_paging_space_action(kill_cause);
+@@ -5049,6 +5139,7 @@
+ 			case MEMORYSTATUS_KILL_SUSPENDED_SWAPPABLE:
+ 				suspended_swappable_apps_remaining = false;
+ 				break;
++			case MEMORYSTATUS_KILL_LARGEST:
+ 			case MEMORYSTATUS_KILL_TOP_PROCESS:
+ 				memstat_no_victim(state, cause);
+ 				break;
+

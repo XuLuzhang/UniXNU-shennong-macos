@@ -1,0 +1,196 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index a840b62..dfbbbf8 100644
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -22,6 +22,7 @@
+ #include "DirectDisk.h"
+ #include "PersistStop.h"
+ #include "DataExtension.h"
++#include "ParallelDisk.h"
+ 
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+@@ -50,6 +51,11 @@ int native_ufs_store_extra_open(uint64_t, uint64_t *, const char **) __attribute
+ int native_ufs_store_extra_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
+ int native_ufs_store_extra_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+ unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
++// Several transfers at once (ParallelDisk.h), when the store's driver has that switched on.
++struct native_ufs_extent;
++int native_ufs_store_parallel(int) __attribute__((weak_import));
++int native_ufs_store_transfer(IOMemoryDescriptor *, const struct native_ufs_extent *, uint32_t, int) __attribute__((weak_import));
++void native_ufs_slots_start(void) __attribute__((weak_import));
+ // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
+ // error, 6 resumed read-only (probe), 7 kept: the store holds no Data of this seed and no reset was asked, so it is left untouched and
+ // this boot's Data runs from the seed alone (header: why). header: persist::checkHeader result.
+@@ -230,6 +236,9 @@ class NativeRamBlock : public IOBlockStorageDevice {
+       return ok;
+     }
+   };
++  static bool parallelStore(bool write) {
++    return &native_ufs_store_parallel && &native_ufs_store_transfer && native_ufs_store_parallel(write);
++  }
+   IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
+   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
+ public:
+@@ -332,6 +341,7 @@ public:
+         }
+         native_data_persist_present = overlay.present;
+         native_data_persist_gpt_after = native_ufs_store_gpt_check();
++        if (direct && &native_ufs_slots_start) native_ufs_slots_start();
+       }
+     }
+     if (const char *stop = persist::storeStop(mode, native_data_persist_state))
+@@ -368,7 +378,11 @@ public:
+   IOReturn doSynchronizeCache() override {
+     if (!online) return kIOReturnNotReady;
+     // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
+-    if (!writeBack) return kIOReturnSuccess;
++    if (!writeBack) {
++      // With parallel writes, those begun before this have ended when it returns.
++      if (direct && parallelStore(true)) { IORWLockWrite(flushRw); IORWLockUnlock(flushRw); }
++      return kIOReturnSuccess;
++    }
+     // Write back: the pages written so far, then their bitmap blocks. Barrier and full requests are both served as a full flush.
+     return flushStore(false) ? kIOReturnSuccess : kIOReturnIOError;
+   }
+@@ -596,13 +610,28 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
+   *actual = 0;
+   if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) return kIOReturnIOError;
+   const uint64_t t0 = mach_absolute_time();
+-  uint8_t *buf = takeStage();
++  // Whole pages need no staging buffer when the store takes them from the request's own memory.
++  const bool parallel = parallelStore(write);
++  uint8_t *buf = !parallel || ((offset | bytes) & 4095) ? takeStage() : nullptr;
+   if (write) { takeRange(first, last); IORWLockRead(flushRw); }
+   *waited += mach_absolute_time() - t0;
+   StoreOps store = storeOps(); store.cached = writeBack;
+   BitCommit commit = {this, store};
+-  bool storeError = false;
+-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
++  bool storeError = false, again = !parallel;
++  if (parallel) {
++    const ParallelPlace place = {store.pages, store.extra};
++    auto move = [&](const ParallelPiece *pieces, uint32_t count, bool out) {
++      return native_ufs_store_transfer(buffer, reinterpret_cast<const native_ufs_extent *>(pieces), count, out);
++    };
++    *actual = isBig ? parallelDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit, place, move, &again)
++                    : parallelDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit, place, move, &again);
++    if (again && !buf) {   // in the order of the locks: the staging buffer comes before the page range
++      if (write) { IORWLockUnlock(flushRw); giveRange(first, last); }
++      buf = takeStage();
++      if (write) { takeRange(first, last); IORWLockRead(flushRw); }
++    }
++  }
++  if (again) *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
+                   : directDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit);
+   if (storeError) {
+     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+@@ -620,7 +649,7 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
+     if (writeBack) { IOLockLock(bitLock); unflushed = true; armFlush(); IOLockUnlock(bitLock); }
+   }
+   if (write) { IORWLockUnlock(flushRw); giveRange(first, last); }
+-  giveStage(buf);
++  if (buf) giveStage(buf);
+   return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
+ }
+ 
+diff --git a/ParallelDisk.h b/ParallelDisk.h
+new file mode 100644
+index 0000000..9b6bee7
+--- /dev/null
++++ b/ParallelDisk.h
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// DirectDisk.h for a store that takes several transfers at once. The whole pages of a request go to the store together, straight from or to
++// the request's memory; what is left at its two ends, parts of a page, goes the old way (directDiskIO: read, merge, write back).
++//   place(block, count, piece*, run*): where the window's `block` is, and how many of `count` blocks follow it there (DataExtension.h)
++//   move(pieces, count, write): 1 all done and nothing under way any more, 0 a store error, -1 not taken: go the old way
++// The rest as in DirectDisk.h. The order that keeps Data whole is the same: every page of the request is on the medium before
++// commit(index, count) sets a bit that names one of them, and commit is done before the caller hears of the write.
++// *again: nothing of the whole pages is committed; the caller runs the request once more with directDiskIO, which is always right.
++#include "DirectDisk.h"
++#include "DataExtension.h"
++
++struct ParallelPiece { uint64_t block, at; uint32_t blocks, extra; };   // native_ufs_extent of the UFS driver
++
++template<class Buf> struct ShiftedBuf {
++  Buf &buf; uint64_t by;
++  uint64_t read(uint64_t at, void *p, uint64_t n) { return buf.read(by + at, p, n); }
++  uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buf.copy(by + at, p, n); }
++};
++
++template<class Seed, class Store, class Buf, class Commit, class Place, class Move>
++static uint64_t parallelDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
++                               uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit, Place place, Move move, bool *again)
++{
++  constexpr uint32_t kPieces = 16;
++  static const uint8_t zero[4096] = {};
++  *storeError = *again = false;
++  if (!length || offset > seed.bytes || length > seed.bytes - offset || !ov.active || (write && ov.readOnly)) return 0;
++  uint64_t done = 0;
++  auto oldWay = [&](uint64_t n) {
++    ShiftedBuf<Buf> part = {buf, done};
++    const uint64_t got = directDiskIO(seed, ov, store, stage, stagePages, write, offset + done, n, part, storeError, commit);
++    done += got;
++    return got == n && !*storeError;
++  };
++  const uint64_t skip = offset & 4095;
++  if (skip && !oldWay(length < 4096 - skip ? length : 4096 - skip)) return done;
++  const uint64_t pages = (length - done) / 4096, first = (offset + done) / 4096;
++  if (pages) {
++    ParallelPiece piece[kPieces];
++    uint32_t held = 0;
++    auto send = [&] {
++      const int result = held ? move(piece, held, write) : 1;
++      held = 0;
++      if (result < 0) *again = true;
++      else if (!result) *storeError = true;
++      return result == 1;
++    };
++    for (uint64_t i = 0; i < pages;) {
++      const uint64_t index = first + i;
++      if (!write && !ov.has(index)) {
++        const uint8_t *page = seed.find(index);
++        if (buf.copy(done + i * 4096, page ? page : zero, 4096) != 4096) { (void) send(); return done; }
++        ++i;
++        continue;
++      }
++      uint32_t run = 1;
++      while (run < 0x100000 && i + run < pages && (write || ov.has(index + run))) ++run;
++      while (run) {
++        uint32_t here = 0;
++        ParallelPiece &p = piece[held];
++        if (!place(persist::pageBlock(ov.pages, first + i), run, &p, &here) || !here || here > run) { (void) send(); *storeError = true; return done; }
++        p.at = done + i * 4096;
++        p.blocks = here;
++        ++held;
++        i += here;
++        run -= here;
++        if (held == kPieces && !send()) return done;
++      }
++    }
++    if (!send()) return done;
++    for (uint64_t i = 0; write && i < pages;) {
++      const uint32_t n = pages - i > 0x100000 ? 0x100000 : static_cast<uint32_t>(pages - i);
++      if (!commit(first + i, n)) { *storeError = true; return done; }
++      i += n;
++    }
++    done += pages * 4096;
++  }
++  if (done < length) (void) oldWay(length - done);
++  return done;
++}
++
++// The place of a window block on a disk with `extra` pages in the extension, 0 without one.
++struct ParallelPlace {
++  uint64_t pages, extra;
++  bool operator()(uint64_t block, uint32_t count, ParallelPiece *piece, uint32_t *run) const {
++    if (!extra) { piece->block = block; piece->extra = 0; *run = count; return true; }
++    struct None {} none;
++    bool inOld;
++    if (!persist::SplitStore<None, None>{none, none, pages - extra, extra}.place(block, count, &inOld, &piece->block, run)) return false;
++    piece->extra = !inOld;
++    return true;
++  }
++};

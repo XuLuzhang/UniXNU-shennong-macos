@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026, UniXNU contributors. All rights reserved.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tomllib
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ALLOWED = {
+    '0001-tb321fu-mmio-single-access.patch': {'NativeUfs.cpp': {'lines': ((92, 100),)}},
+    '0002-tb321fu-host-checks.patch': {'NativeUfs.cpp': {'lines': ((180, 222), (995, 1012))},
+                                       'RootQueue.h': {'after': (2,)}},
+    '0003-tb321fu-probe-readout.patch': {'NativeUfs.cpp': {'lines': ((824, 859), (2167, 2216))}},
+    '0004-tb321fu-host-lock-busy.patch': {'RootCommands.h': {'lines': ((240, 257), (266, 274), (282, 341))}},
+    # 256 GB unit: macOS owns the partition named unixnu, never Android's userdata. Only the name line may change.
+    '0005-tb321fu-unixnu-partition.patch': {'RootLayout.h': {'lines': ((108, 108),)},
+                                              'tests/RootLayout.cpp': {'lines': ((42, 42),), 'after': (70,)},
+                                              'tests/root_path_fixture.py': {'lines': ((61, 61),)}},
+    # The display's stage 1 tables and the option that reaches them; nothing of the storage path.
+    '0006-tb321fu-dpu-scanout.patch': {'NativeUfs.cpp': {'lines': ((323, 324), (331, 331), (341, 341), (1124, 1124)),
+                                                        'after': (305, 383, 385)}},
+    # The grown Data disk's second window: a third write window over the partition unixnu_ext, opened after the store's own.
+    '0007-tb321fu-data-extension.patch': {'NativeUfs.cpp': {'after': (1241, 1340, 2284)},
+                                          'RootCommands.h': {'after': (275, 278)},
+                                          'RootLayout.h': {'after': (24, 140)},
+                                          'tests/RootLayout.cpp': {'after': (107,)}},
+    # Several requests at once beside the old path, which stays as it is: new files, their two includes, the wait for them in a panic
+    # and more bounce buffers for the root windows.
+    '0008-tb321fu-slots.patch': {'NativeUfs.cpp': {'lines': ((1873, 1873), (1908, 1908), (1913, 1913),),
+                                                   'after': (27, 1216, 1529, 1547, 1557, 1653, 1866, 1911, 1936)},
+                                 'UfsSlots.h': {'after': (0,)}, 'UfsSlotsHost.h': {'after': (0,)},
+                                 'UfsSlotsSwitch.h': {'after': (0,)}, 'tests/UfsSlots.cpp': {'after': (0,)},
+                                 'tests/UfsSlotsModel.h': {'after': (0,)}},
+    # The registry label of the read-only system disks, set before they are published; no request goes another way.
+    '0009-tb321fu-internal-disks.patch': {'NativeUfs.cpp': {'after': (6, 1848)}},
+}
+LOCK = '0004-tb321fu-host-lock-busy.patch'
+FIXTURES = (('allowlist-layout.patch', 'RootLayout.h:'), ('allowlist-stop-queue.patch', 'RootQueue.h:18:'),
+            ('allowlist-store-write.patch', 'NativeUfs.cpp:1328:'),
+            ('allowlist-host-window.patch', 'RootCommands.h:278:'))
+ACCESSORS = {'__ZL6read32mm': 'ldr', '__ZL7write32mmj': 'str'}
+DEFINED = ('_native_source_storage_start', '_native_ufs_source_create', '_verified_root_key',
+           '_native_ram_block_volume_seed', '_sheng_boot_watchdog_policy', '_boot_log_start',
+           '_native_key_store_start', '_native_aks_device_id', '_native_keyevents_allocate', '_native_initproc_trace',
+           '_native_ufs_slots_set', '_native_ufs_slots_end', '_native_ufs_slots_quiet', '_native_ufs_store_transfer')
+EVENTS_INIT = '__GLOBAL__sub_I_NativeKeyStoreEvents.cpp'
+ABSENT = ('_native_ufs_rpmb_scsi', '_native_ufs_store_write_cached')
+SHENG_CASES = ('SmmuTakeover', 'TransferPoll')
+HOST = ['-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-g']
+WINDOWS = (('OS', 'UNIXNU_ROOT_OS'), ('SystemOS', 'UNIXNU_ROOT_SYSTEMOS'), ('App', 'UNIXNU_ROOT_APP'))
+MACRO = 'OSDefineMetaClassAndAbstractStructors(IOBlockStorageDevice,IOService)'
+NOTICE = ('/* Changed by UniXNU-tb321fu on 2026-12-08: the metaclass registers as UniXNUBlockStorageDevice below '
+          'the loaded IOStorageFamily class. */\n')
+REGISTRATION = '''
+extern "C" const OSMetaClass *native_source_storage_parent(void);
+OSDefineMetaClassWithInit(IOBlockStorageDevice, IOService, )
+IOBlockStorageDevice::MetaClass::MetaClass()
+    : OSMetaClass("UniXNUBlockStorageDevice", native_source_storage_parent(), sizeof(IOBlockStorageDevice)) {}
+OSDefineAbstractStructors(IOBlockStorageDevice, IOService)
+OSDefineOperatorMethods(IOBlockStorageDevice)
+'''
+
+
+def helper(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def tool(name):
+    for cand in (shutil.which(name), f'/opt/homebrew/opt/llvm/bin/{name}', f'/usr/local/opt/llvm/bin/{name}'):
+        if cand and Path(cand).is_file():
+            return cand
+    raise SystemExit(f'{name} not found')
+
+
+def series(folder, allowed=None):
+    names = [line.strip() for line in (folder / 'series').read_text().splitlines()
+             if line.strip() and not line.startswith('#')]
+    unnamed = [name for name in names if allowed is not None and name not in allowed]
+    if unnamed:
+        raise SystemExit(f'patches/ufs/series: {", ".join(unnamed)} not named in the patch allowlist')
+    return [folder / name for name in names]
+
+
+def ram_block(unixnu, patches, out):
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(unixnu / 'drivers/RamBlock', out, ignore=shutil.ignore_patterns('Test', '.git'))
+    subprocess.run(['git', 'init', '-q', str(out)], check=True)
+    for patch in patches:
+        subprocess.run(['git', '-C', str(out), 'apply', str(patch)], check=True)
+    return out / 'NativeRamBlock.cpp'
+
+
+def store_stop_failures(text):
+    attach = text[text.find('  void attachStore() {'):text.find('  bool available() const')]
+    direct = text[text.find('IOReturn NativeRamBlock::directReadWrite('):]
+    direct = direct[:direct.find('\n}\n')]
+    error = direct[direct.find('  if (storeError) {'):]
+    error = error[:error.find('\n  }\n')]
+    failures = [] if text.count('persist::storeStop(') == 2 else [f'{text.count("persist::storeStop(")} store stops, not 2']
+    if 'persist::storeStop(mode, native_data_persist_state)' not in attach[attach.rfind('native_data_persist_gpt_after'):]:
+        failures.append('attachStore does not stop at its end')
+    if 'if (storeError) {' not in direct or 'persist::storeStop(storeMode, 5)' not in error:
+        failures.append('directReadWrite does not stop on a store error')
+    return failures
+
+
+def stage(refer, commit, out, patches):
+    subprocess.run(['git', '-C', str(refer), 'cat-file', '-e', f'{commit}^{{commit}}'], check=True)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    tree = subprocess.run(['git', '-C', str(refer), 'archive', commit], check=True, stdout=subprocess.PIPE).stdout
+    subprocess.run(['tar', '-x', '-C', str(out)], input=tree, check=True)
+    git = ['git', '-C', str(out), '-c', 'user.name=tb321fu', '-c', 'user.email=tb321fu@localhost']
+    subprocess.run(['git', 'init', '-q', str(out)], check=True)
+    subprocess.run(git + ['add', '-A'], check=True)
+    subprocess.run(git + ['commit', '-q', '-m', commit], check=True)
+    for patch in patches:
+        subprocess.run(git + ['apply', str(patch)], check=True)
+    subprocess.run(git + ['add', '-A'], check=True)
+    return subprocess.run(git + ['diff', '--cached', '-U0', 'HEAD'], check=True, text=True,
+                          stdout=subprocess.PIPE).stdout
+
+
+def files(directory):
+    return {str(path.relative_to(directory)): sha(path) for path in sorted(directory.rglob('*'))
+            if path.is_file() and '.git' not in path.relative_to(directory).parts}
+
+
+def every_patch():
+    union = {}
+    for allowed in ALLOWED.values():
+        for name, spans in allowed.items():
+            for kind, values in spans.items():
+                union.setdefault(name, {}).setdefault(kind, ())
+                union[name][kind] += values
+    return union
+
+
+def allowlist_failures(diff, allowed):
+    failures, name, old, hunk = [], None, 0, False
+    for line in diff.splitlines():
+        if line.startswith('diff --git '):
+            name, hunk = line.split(' b/', 1)[1], False
+            if name not in allowed:
+                failures.append(f'{name}: no patch of the allowlist changes it')
+            continue
+        header = re.match(r'@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@', line)
+        if header:
+            old, hunk = int(header.group(1)) + (header.group(2) == '0'), True
+            continue
+        if not hunk or name not in allowed or not line or line[0] not in ' +-':
+            continue
+        if line[0] == ' ':
+            old += 1
+            continue
+        lines, after, at = allowed[name].get('lines', ()), allowed[name].get('after', ()), old
+        if line[0] == '-':
+            inside = any(start <= at <= end for start, end in lines)
+            old += 1
+        else:
+            inside = any(start <= at <= end + 1 for start, end in lines) or at - 1 in after
+        if not inside:
+            failures.append(f'{name}:{at}: {line[:60]!r} is outside the allowlist')
+    return failures
+
+
+def accessor_failures(objdump, obj):
+    text = subprocess.run([objdump, '-d', '--no-show-raw-insn', '--no-leading-addr',
+                           '--disassemble-symbols=' + ','.join(ACCESSORS), str(obj)],
+                          check=True, text=True, stdout=subprocess.PIPE).stdout
+    bodies, current = {}, None
+    for line in text.splitlines():
+        label = re.fullmatch(r'(?:[0-9a-f]+ )?<?([\w.$]+)>?:', line.strip())
+        if label:
+            current = label.group(1)
+            bodies[current] = []
+        elif current and line.strip():
+            bodies[current].append(' '.join(line.split(';')[0].split()))
+    failures = []
+    for symbol, wanted in ACCESSORS.items():
+        body = bodies.get(symbol)
+        if not body:
+            failures.append(f'{symbol}: not in {obj.name}')
+            continue
+        memory = [instruction for instruction in body if re.match(r'(ld|st)\w*\s', instruction)]
+        if len(memory) != 1:
+            failures.append(f'{symbol}: {len(memory)} memory accesses {memory}, not one')
+        for instruction in memory:
+            if not re.fullmatch(rf'{wanted} w(?:[12]?\d|30), \[x(?:[12]?\d|30), x(?:[12]?\d|30)\]', instruction):
+                failures.append(f'{symbol}: {instruction!r} is not one {wanted} of a w register at a register '
+                                'offset with no writeback')
+    return failures
+
+
+def symbol_failures(nm, archive):
+    rows = [line.split() for line in subprocess.run([nm, '-P', str(archive)], check=True, text=True,
+                                                     stdout=subprocess.PIPE).stdout.splitlines()]
+    symbols = [(row[0], row[1]) for row in rows if len(row) >= 2 and not row[0].endswith(':')]
+    defined = {name for name, kind in symbols if kind not in 'Uvw'}
+    every = {name for name, _ in symbols}
+    failures = [f'{name} is not defined in the archive' for name in DEFINED if name not in defined]
+    failures += [f'{name} is in the archive' for name in ABSENT if name in every]
+    failures += [f'{name} is in the archive' for name in sorted(every) if name.startswith('_boot_reset_')]
+    if '_PE_builtin_boot_args' in defined:
+        failures.append('_PE_builtin_boot_args is defined in the archive')
+    return failures
+
+
+def init_failures(nm, objdump, obj):
+    sections = subprocess.run([objdump, '--section-headers', str(obj)], check=True, text=True,
+                              stdout=subprocess.PIPE).stdout
+    rows = [line.split() for line in subprocess.run([nm, '-P', str(obj)], check=True, text=True,
+                                                     stdout=subprocess.PIPE).stdout.splitlines()]
+    failures = [f'{obj.name} runs an initializer at kernel start'] if '__mod_init_func' in sections else []
+    if not any(len(row) >= 2 and row[0] == EVENTS_INIT and row[1] == 'T' for row in rows):
+        failures.append(f'{EVENTS_INIT} is no global function of {obj.name}')
+    return failures
+
+
+def host(command, log, env):
+    result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=120)
+    log.write_text(result.stdout)
+    if result.returncode:
+        raise SystemExit(f'{command[0]} {Path(command[-1]).name}: rc {result.returncode}\n{result.stdout[-4000:]}')
+    return result.stdout
+
+
+def host_cases(staged, unlocked, device, out, ram):
+    out.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, PATH='/usr/bin:' + os.environ.get('PATH', ''))
+    openssl = subprocess.run(['brew', '--prefix', 'openssl@3'], check=True, text=True,
+                             stdout=subprocess.PIPE).stdout.strip()
+    passed = [host([sys.executable, str(staged / 'tests/check_root_path_host.py'), '--output', str(out / 'root-path'),
+                    '--openssl-prefix', openssl], out / 'root-path.log', env)]
+    cases = [(staged / f'tests/{name}.cpp', [], []) for name in SHENG_CASES]
+    cases += [(device / 'scripts/ufs-cases/TakeoverCheck.cpp', ['-I', str(staged)], []),
+              (device / 'scripts/ufs-cases/StorageGate.cpp', ['-I', str(device / 'package')], []),
+              (device / 'scripts/ufs-cases/BootLogOpen.cpp', ['-I', str(device / 'package')], []),
+              (device / 'scripts/ufs-cases/PersistStop.cpp', ['-I', str(ram)], []),
+              (device / 'scripts/ufs-cases/DataExtension.cpp', ['-O1', '-Wno-unused-function', '-I', str(ram)], []),
+              (device / 'scripts/ufs-cases/SmmuPlan.cpp', ['-I', str(staged)],
+               [str(device / 'scripts/ufs-cases/smmu-5a-smmu.txt')]),
+              (device / 'scripts/ufs-cases/HostLock.cpp', ['-I', str(staged)], []),
+              (staged / 'tests/UfsSlots.cpp', ['-O1'], []),
+              (device / 'scripts/ufs-cases/ParallelData.cpp',
+               ['-O1', '-Wno-unused-function', '-I', str(staged), '-I', str(ram)], [])]
+    for source, includes, arguments in cases:
+        binary = out / source.stem
+        host(['xcrun', 'clang++', *HOST, *includes, str(source), '-o', str(binary)], out / f'{source.stem}.build.log',
+             env)
+        passed.append(host([str(binary), *arguments], out / f'{source.stem}.log', env))
+    lock = device / 'scripts/ufs-cases/HostLock.cpp'
+    binary = out / 'HostLockUnlocked'
+    host(['xcrun', 'clang++', *HOST, '-I', str(unlocked), str(lock), '-o', str(binary)],
+         out / 'HostLockUnlocked.build.log', env)
+    result = subprocess.run([str(binary)], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=120)
+    (out / 'HostLockUnlocked.log').write_text(result.stdout)
+    if result.returncode == 0:
+        raise SystemExit(f'HostLock.cpp passes against patches/ufs without {LOCK}')
+    passed.append(f'PASS: host lock: the case fails against patches/ufs without {LOCK}, rc {result.returncode}')
+    literal = re.search(r'constexpr uint32_t kProbeDmaBytes = (\d+);', (staged / 'NativeUfs.cpp').read_text())
+    if not literal:
+        raise SystemExit('NativeUfs.cpp: probe 7 names no kProbeDmaBytes')
+    for value, compiles in ((int(literal.group(1)), True), (int(literal.group(1)) + 4096, False)):
+        case = out / f'ProbeDma{value}.cpp'
+        case.write_text('#include <cstdint>\nnamespace {\n#include "RootTransportLayout.h"\n}\n'
+                        f'static_assert(kDmaBytes == {value}, "probe 7 allocates the root path DMA size");\n')
+        result = subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsyntax-only', '-I', str(staged), str(case)],
+                                env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if (result.returncode == 0) != compiles:
+            raise SystemExit(f'probe 7 DMA size case {value}: rc {result.returncode}, expected '
+                             f'{"a compile" if compiles else "a refusal"}\n{result.stdout[-2000:]}')
+        passed.append(f'probe 7 DMA size {value}: {"equal to kDmaBytes" if compiles else "refused"}')
+    return [line for text in passed for line in text.splitlines() if line.startswith('PASS') or 'DMA size' in line]
+
+
+def policy_failures(policies, expected):
+    failures, headers, keys = [], [], set()
+    for name, (digest, identity) in expected.items():
+        key = (policies / name / 'trusted-key.bin').read_bytes()
+        header = (policies / name / 'manifest.header.bin').read_bytes()
+        verification = json.loads((policies / name / 'verification.json').read_text())
+        if (len(key) != 395 or not verification.get('real_c_signature_and_block_verification') or
+                verification.get('image_sha256') != digest or verification.get('volume_uuid') != identity.upper()):
+            failures.append(f'{name}: {policies / name} is no complete verification of the profile image')
+        if len(header) != 544 or header[56:88].hex() != digest:
+            failures.append(f'{name}: manifest.header.bin does not sign the profile image')
+        if header[40:56] != uuid.UUID(identity).bytes:
+            failures.append(f'{name}: manifest.header.bin names volume {uuid.UUID(bytes=header[40:56])}, not the '
+                            f'profile\'s {identity}')
+        block, size, count = struct.unpack('<QQQ', header[16:40])
+        if (size != verification.get('image_bytes') or block * count != size or
+                verification.get('blocks_verified') != count):
+            failures.append(f'{name}: manifest.header.bin covers {count} blocks of {block} bytes, {size} bytes, not '
+                            f'the {verification.get("image_bytes")} bytes the C check verified')
+        if header[120:152] != hashlib.sha256(key).digest():
+            failures.append(f'{name}: trusted-key.bin is not the anchor manifest.header.bin signs')
+        keys.add(key)
+        headers.append(header)
+    if len(keys) != 1:
+        failures.append(f'{policies}: the windows carry {len(keys)} anchors, not one')
+    return failures, headers, keys.pop() if len(keys) == 1 else None
+
+
+def anchor_text(key):
+    return '#include <stdint.h>\nconst uint8_t verified_root_key[395] = {' + ','.join(str(b) for b in key) + '};\n'
+
+
+def anchor_failures(text, headers):
+    found = re.search(r'verified_root_key\[395\] = \{([0-9,]+)\};', text)
+    key = bytes(int(value) for value in found.group(1).split(',')) if found else b''
+    if len(key) != 395:
+        return [f'the kernel anchor holds {len(key)} bytes, not 395']
+    return [f'policy {index}: signs anchor {header[120:152].hex()[:16]}, the kernel links '
+            f'{hashlib.sha256(key).hexdigest()[:16]}' for index, header in enumerate(headers)
+            if header[120:152] != hashlib.sha256(key).digest()]
+
+
+def policy_bundle(headers, out):
+    cursor = 32 + 16 * len(headers)
+    table = bytearray()
+    for header in headers:
+        table += struct.pack('<QQ', cursor, len(header))
+        cursor += len(header)
+    (out / 'root-policies.bin').write_bytes(struct.pack('<8sQQQ', b'VROOTB01', 1, len(headers), cursor) + table +
+                                            b''.join(headers))
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='build-tb321fu-source-storage.py')
+    parser.add_argument('--tree', type=Path, default=ROOT)
+    parser.add_argument('--device', type=Path, default=os.environ.get('UNIXNU_DEVICE'))
+    parser.add_argument('--unixnu', type=Path)
+    args = parser.parse_args()
+    if not args.device:
+        parser.error('UNIXNU_DEVICE is not set; run through unixnu build kernel')
+    tree, device = args.tree.resolve(), Path(args.device).resolve()
+    unixnu = (args.unixnu or (tree / 'components.toml').resolve().parent).resolve()
+    if not (unixnu / 'kits/VerifiedRoot/include/verified_root.h').is_file():
+        parser.error(f'{unixnu} is no UniXNU checkout with kits/VerifiedRoot: pass --unixnu')
+    build_id = os.environ.get('UNIXNU_IPSW_BUILD')
+    storage_commit = os.environ.get('UNIXNU_IOSTORAGEFAMILY_COMMIT')
+    if not build_id or not storage_commit:
+        parser.error('UNIXNU_IPSW_BUILD and UNIXNU_IOSTORAGEFAMILY_COMMIT are not set; run through unixnu build kernel')
+    if os.environ.get('UNIXNU_XNU_ARCH') != 'arm64e' or os.environ.get('UNIXNU_XNU_TARGET') != 'macosx':
+        parser.error('this archive is for the arm64e kernel of the macOS profile')
+    build = helper('source_compile', tree / 'scripts/build-sheng-source-drivers.py')
+    headers = helper('source_headers', tree / 'scripts/prepare-storage-headers.py')
+    target = helper('source_target', tree / 'scripts/kernel_target.py')
+    pin = next(source['commit'] for source in tomllib.loads((device / 'feeds.toml').read_text())['source']
+               if source['name'] == 'ShengUfsPort')
+    refer = tree / 'refer/ShengUfsPort'
+    out = tree / 'build/tb321fu-source-storage'
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    patches = series(device / 'patches/ufs', ALLOWED)
+    for patch in patches:
+        failures = allowlist_failures(stage(refer, pin, out / 'alone', [patch]), ALLOWED[patch.name])
+        if failures:
+            raise SystemExit(f'{patch.name} leaves its own ranges:\n' + '\n'.join(failures))
+    stage(refer, pin, out / 'alone', [])
+    staged = out / 'ShengUfs'
+    diff = stage(refer, pin, staged, patches)
+    failures = allowlist_failures(diff, every_patch())
+    if failures:
+        raise SystemExit('patches/ufs leave the allowlist:\n' + '\n'.join(failures))
+    for fixture, where in FIXTURES:
+        path = device / 'scripts/ufs-cases' / fixture
+        subprocess.run(['git', '-C', str(out / 'alone'), 'apply', '--check', str(path)], check=True)
+        red = allowlist_failures(diff + path.read_text(), every_patch())
+        if not any(failure.startswith(where) for failure in red):
+            raise SystemExit(f'the allowlist takes the fixture {fixture}: {red}')
+    shutil.rmtree(out / 'alone')
+    unlocked = out / 'unlocked'
+    stage(refer, pin, unlocked, [patch for patch in patches if patch.name != LOCK])
+    checks = []
+
+    def passed(text):
+        checks.append(text)
+        print(text, flush=True)
+
+    passed(f'allowlist: each of {len(patches)} patches inside its own ranges, the series inside them all, the '
+           'RootLayout.h:108, RootQueue.h hostStopQueue, NativeUfs.cpp:1328 store write and RootCommands.h:278 '
+           'hostInWindow fixtures refused')
+    ram_patches = series(device / 'patches/ramblock')
+    ram = ram_block(unixnu, ram_patches, out / 'RamBlock')
+    unpatched = ram_block(unixnu, [], out / 'RamBlockPin')
+    text = ram.read_text()
+    failures = store_stop_failures(text)
+    stop = '    if (const char *stop = persist::storeStop(storeMode, 5))\n'
+    moved = text.replace(stop, '', 1).replace('  void persistFailed() {', '  void persistFailed() {\n' + stop + '      ;', 1)
+    if failures or len(store_stop_failures(unpatched.read_text())) != 3 or not store_stop_failures(moved):
+        raise SystemExit(f'NativeRamBlock.cpp store stops: {failures or "the pin or a stop outside directReadWrite passes"}')
+    passed('ramblock: patches/ramblock stops the boot at the end of attachStore and in directReadWrite on a store '
+           'error; the pin and a stop moved out of directReadWrite refused')
+    for line in host_cases(staged, unlocked, device, out / 'host', ram.parent):
+        passed(line)
+    shutil.rmtree(unlocked)
+    header_report = headers.prepare((tree / 'refer/IOStorageFamily').resolve(), storage_commit, out / 'headers')
+    expected = {}
+    for name, prefix in WINDOWS:
+        digest, identity = os.environ.get(prefix + '_SHA256'), os.environ.get(prefix + '_UUID')
+        if not digest or not identity:
+            parser.error(f'the OS profile has no [root] {name.lower()}_image_sha256 and {name.lower()}_volume_uuid')
+        expected[name] = (digest, identity)
+    failures, headers, key = policy_failures(device / 'scripts/policies' / build_id, expected)
+    if failures:
+        raise SystemExit('scripts/policies:\n' + '\n'.join(failures))
+    policy_bundle(headers, out)
+    anchor = out / 'RootAnchor.c'
+    anchor.write_text(anchor_text(key))
+    failures = anchor_failures(anchor.read_text(), headers)
+    other = bytearray(key)
+    other[-4] ^= 1
+    if failures or not anchor_failures(anchor_text(bytes(other)), headers):
+        raise SystemExit(f'the kernel anchor and the policy headers: {failures or "a changed anchor passes"}')
+    passed(f'anchor: the kernel links the anchor all {len(headers)} headers sign, sha256 '
+                  f'{hashlib.sha256(key).hexdigest()[:16]}; a changed anchor refused')
+    base = out / 'IOBlockStorageDevice.cpp'
+    original = (tree / 'refer/IOStorageFamily/IOBlockStorageDevice.cpp').read_text()
+    end = original.index(' */\n') + len(' */\n')
+    if original.count(MACRO) != 1 or '@APPLE_LICENSE_HEADER_END@' not in original[:end]:
+        parser.error('the pinned IOBlockStorageDevice.cpp changed its license header or registration macro')
+    base.write_text(original[:end] + NOTICE + original[end:].replace(MACRO, REGISTRATION))
+    macos = out / 'macos-target.h'
+    macos.write_text('#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n')
+    obj = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+    cpp = json.loads((obj / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    c = json.loads((obj / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
+    bsd = json.loads((obj / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
+    includes = ['-I', str(out / 'headers/include'), '-I', str(unixnu / 'kits/VerifiedRoot/include'),
+                '-I', str(unixnu / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk')]
+    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1', '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',
+             '-DNATIVE_VERIFIED_POLICY_HANDOFF=1', '-include', str(macos)]
+    sources = [base, staged / 'NativeUfs.cpp', ram, unpatched, device / 'package/SourceStorage.cpp',
+               device / 'package/SourceRootPolicies.cpp', device / 'package/SourceRootBinding.cpp',
+               device / 'package/BootWatchdogPolicy.c', device / 'package/BootLog.c', device / 'package/KeyStore.cpp',
+               device / 'package/InitprocTrace.c', device / 'package/StorageSwitch.c',
+               unixnu / 'kits/VerifiedRoot/src/verified_root.c',
+               unixnu / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
+    objcopy, objdump, nm = tool('llvm-objcopy'), tool('llvm-objdump'), tool('llvm-nm')
+    objects, inputs = [], {}
+    for source in sources:
+        bsd_file = source.name in ('BootWatchdogPolicy.c', 'InitprocTrace.c', 'StorageSwitch.c')
+        record = (bsd if bsd_file else c) if source.suffix == '.c' else cpp
+        output = out / ((source.parent.name if source == unpatched else '') + source.stem + '.o')
+        command = build.compile_command(record, source, output, includes, flags)
+        if source == base:
+            command.append('-Wno-error')
+        result = subprocess.run(command, cwd=record['directory'], text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        (out / (output.stem + '.command.json')).write_text(json.dumps(command, indent=2) + '\n')
+        (out / (output.stem + '.log')).write_text(result.stdout)
+        if result.returncode:
+            raise SystemExit(result.stdout[-6000:])
+        target.check_object(output.read_bytes(), source.name)
+        if source == unpatched:
+            if '_native_ufs_store_write_cached is in the archive' not in symbol_failures(nm, output):
+                raise SystemExit('the symbol check takes NativeRamBlock.cpp without patches/ramblock')
+            passed('ramblock: NativeRamBlock.cpp without patches/ramblock imports _native_ufs_store_write_cached and '
+                   'is refused; the patched one writes the store through')
+            continue
+        if source.name == 'NativeUfs.cpp':
+            failures = accessor_failures(objdump, output)
+            if failures:
+                raise SystemExit('NativeUfs.cpp register accessors:\n' + '\n'.join(failures))
+            for fixture in ('accessor-postindex', 'accessor-wzr'):
+                fixed = out / f'{fixture}.o'
+                subprocess.run(['xcrun', 'clang', '-target', target.TRIPLE, '-c',
+                                str(device / f'scripts/ufs-cases/{fixture}.s'), '-o', str(fixed)], check=True)
+                if not accessor_failures(objdump, fixed):
+                    raise SystemExit(f'the accessor check takes the {fixture} fixture')
+            passed('accessors: one ldr and one str at a register offset, '
+                          'the post-index and wzr fixtures refused')
+        if source.name in ('IOBlockStorageDevice.cpp', 'NativeUfs.cpp', 'NativeRamBlock.cpp'):
+            late = output.with_suffix('.late.o')
+            subprocess.run([objcopy, '--remove-section=__DATA,__mod_init_func',
+                            f'--globalize-symbol=__GLOBAL__sub_I_{source.name}', output, late], check=True)
+            output = late
+        objects.append(output)
+        inputs[str(source)] = sha(source)
+    events_source = tree / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp'
+    events = tree / 'build/apple-key-store-state/NativeKeyStoreEvents.o'
+    if not events.is_file():
+        raise SystemExit(f'{events} is missing: component:AppleKeyStoreState builds it before this recipe')
+    late = out / 'NativeKeyStoreEvents.late.o'
+    subprocess.run([objcopy, '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol={EVENTS_INIT}', events,
+                    late], check=True)
+    failures = init_failures(nm, objdump, late)
+    if failures or not init_failures(nm, objdump, events):
+        raise SystemExit(f'NativeKeyStoreEvents.o: {failures or "the object as built passes"}')
+    passed('keystore: NativeKeyStoreEvents.o registers AppleKeyStore only through native_key_store_start; '
+           'the object as built, with its initializer at kernel start, refused')
+    objects.append(late)
+    inputs[str(events_source)] = sha(events_source)
+    inputs[str(events)] = sha(events)
+    staged_files = files(staged)
+    if inputs[str(staged / 'NativeUfs.cpp')] != staged_files['NativeUfs.cpp']:
+        raise SystemExit('the compiled NativeUfs.cpp is not the staged one')
+    archive = out / 'libTb321fuSourceStorage.a'
+    subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
+    failures = symbol_failures(nm, archive)
+    if failures:
+        raise SystemExit('libTb321fuSourceStorage.a:\n' + '\n'.join(failures))
+    passed('symbols: ' + ', '.join(DEFINED) + ' defined; ' + ', '.join(ABSENT) +
+                  ', _boot_reset_* and a defined _PE_builtin_boot_args absent')
+    stage(refer, pin, out / 'recheck', patches)
+    again = files(out / 'recheck')
+    changed = sorted(name for name in set(staged_files) | set(again) if staged_files.get(name) != again.get(name))
+    if changed:
+        raise SystemExit('a second export of the pin with patches/ufs differs from what was compiled: ' +
+                         ', '.join(changed))
+    shutil.rmtree(out / 'recheck')
+    passed(f'export: a second export of {pin[:8]} with patches/ufs equals the stage NativeUfs.cpp was compiled from')
+    report = dict(archive=str(archive), archive_sha256=sha(archive), ufs_commit=pin,
+                  patches={patch.name: sha(patch) for patch in patches + ram_patches}, stage_sha256=staged_files,
+                  sources=inputs,
+                  headers=header_report, target=target.TRIPLE, policy_bundle_sha256=sha(out / 'root-policies.bin'),
+                  trusted_key_sha256=hashlib.sha256(key).hexdigest(), checks=checks)
+    (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(archive)
+
+
+if __name__ == '__main__':
+    main()

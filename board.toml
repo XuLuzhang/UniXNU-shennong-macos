@@ -39,6 +39,7 @@ archives = [
   "component:ArmCpu",
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
+  "build-tb321fu-source-storage.py",
   "component:SoftwareAES",
 ]
 
@@ -99,9 +100,10 @@ lba_bytes = 4096
 [payload]
 volume = "UNIXNU"
 loader = "firmware"
-title = "macOS 27.3 (shennong)"
+title = "macOS 27.3 UFS-Probe (shennong)"
 size_mib = 200
-kernel_args = ["-v", "vc-text=1", "uefi-watchdog=1", "autoreset=180", "usb-console=1"]
+kernel_args = ["-v", "vc-text=1", "uefi-watchdog=1", "autoreset=120", "usb-console=1", "native-ufs-probe=7"]
+root_policies = "{tree}/build/tb321fu-source-storage/root-policies.bin"
 
 [payload.adt]
 chip_id = "0x6050"

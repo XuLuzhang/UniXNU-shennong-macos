@@ -1,0 +1,75 @@
+An interrupted read of an earlier part of a 16 KiB slide page is taken again; it no longer kills the process with SIGBUS.
+
+native-4k-shared-region-slide.patch (UniXNU, earlier in the series) slides the shared cache in 4 KiB parts and reads the earlier
+parts of a slide page with shared_region_pager_peek(). vm_fault_page() returns VM_FAULT_INTERRUPTED there when the thread has a
+signal pending, and VM_FAULT_BUSY for a caller that must not wait (madvise(MADV_WILLNEED)). The peek reported both, and an interrupted
+wait for memory, as errors of the page. It now returns MACH_SEND_INTERRUPTED and KERN_ALREADY_WAITING, and the request ends with that
+result, as the source fault of the same request always did: the interrupted thread takes the fault again, the madvise skips the page.
+Read errors, bad signatures and bad slide info are reported as before. vm.shared_region_pager_slid_again counts these requests.
+
+Origin: Nothing1024/y700-gen3-macos pull request 10, commit 7c65eca19387e5bede29787ac0314c82d5be690d, by GitHub user ivkiwi (also
+UniXNU/UniXNU pull request 448). The counter and the comments were added here on 2026-12-30.
+Licence: the file names none; the LICENSE of that repository is BSD-2-Clause-Patent, Copyright (c) 2026, UniXNU contributors. The
+changed files are Apple's XNU, APSL-2.0.
+
+Remove this patch when the pinned UniXNU has the repair: it then no longer applies.
+
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -353,6 +353,7 @@
+ uint64_t shared_region_pager_copied = 0;
+ uint64_t shared_region_pager_slid = 0;
+ uint64_t shared_region_pager_slid_error = 0;
++uint64_t shared_region_pager_slid_again = 0;    /* requests ended by an interrupted or busy read of an earlier part */
+ uint64_t shared_region_pager_reclaimed = 0;
+ 
+ /* internal prototypes */
+@@ -513,7 +514,12 @@
+ 		if (vm_page_wait(fault_info->interruptible)) {
+ 			goto retry;
+ 		}
+-		return KERN_RESOURCE_SHORTAGE;
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		/* vm_fault_page() has released the object: nothing to undo here. */
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(object);
+ 		vm_object_unlock(object);
+@@ -930,6 +936,15 @@
+ 					top_page = VM_PAGE_NULL;
+ 				}
+ 				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					/*
++					 * The read of an earlier part was interrupted, or would have had to wait: not an error of the
++					 * page. End the request as the source fault above does; the source page is already released.
++					 */
++					shared_region_pager_slid_again++;
++					retval = kr;
++					goto done;
++				}
+ 				if (kr != KERN_SUCCESS) {
+ 					if (panic_on_dyld_issue) {
+ 						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -3558,6 +3558,7 @@
+ extern uint64_t shared_region_pager_copied;
+ extern uint64_t shared_region_pager_slid;
+ extern uint64_t shared_region_pager_slid_error;
++extern uint64_t shared_region_pager_slid_again;
+ extern uint64_t shared_region_pager_reclaimed;
+ SYSCTL_QUAD(_vm, OID_AUTO, shared_region_pager_copied,
+     CTLFLAG_RD | CTLFLAG_LOCKED, &shared_region_pager_copied, "");
+@@ -3565,6 +3566,8 @@
+     CTLFLAG_RD | CTLFLAG_LOCKED, &shared_region_pager_slid, "");
+ SYSCTL_QUAD(_vm, OID_AUTO, shared_region_pager_slid_error,
+     CTLFLAG_RD | CTLFLAG_LOCKED, &shared_region_pager_slid_error, "");
++SYSCTL_QUAD(_vm, OID_AUTO, shared_region_pager_slid_again,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &shared_region_pager_slid_again, "");
+ SYSCTL_QUAD(_vm, OID_AUTO, shared_region_pager_reclaimed,
+     CTLFLAG_RD | CTLFLAG_LOCKED, &shared_region_pager_reclaimed, "");
+ extern int shared_region_destroy_delay;

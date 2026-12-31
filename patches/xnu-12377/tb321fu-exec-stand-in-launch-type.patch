@@ -1,0 +1,44 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2955,6 +2955,19 @@
+ 	return regular;
+ }
+ 
++/* The program that ran in a denied daemon's place: ours, not Apple's (mac_proc_check_launch_constraints). */
++extern bool native_exec_is_stand_in(struct vnode *vp);
++bool
++native_exec_is_stand_in(struct vnode *vp)
++{
++	char *path = zalloc(ZV_NAMEI);
++	int len = MAXPATHLEN;
++	const bool ours = native_exec_stand_in[0] == '/' && vp != NULLVP && vn_getpath(vp, path, &len) == 0 &&
++	    strncmp(path, native_exec_stand_in, MAXPATHLEN) == 0;
++	zfree(ZV_NAMEI, path);
++	return ours;
++}
++
+ /*
+  * exec_activate_image
+  *
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -900,6 +900,7 @@
+  */
+ #include <sys/mount.h>
+ extern int native_verified_block_root_authorized(dev_t);
++extern bool native_exec_is_stand_in(struct vnode *);
+ static bool
+ on_app_cryptex(struct vnode *vp)
+ {
+@@ -989,6 +990,11 @@
+ 		}
+ 		if (lcd.launch_type == CS_LAUNCH_TYPE_NONE && original_parent_id == 1 && on_app_cryptex(vp)) {
+ 		        lcd.launch_type = CS_LAUNCH_TYPE_SYSTEM_SERVICE;
++		}
++		/* The stand-in for a denied daemon is a program of ours in the job of an Apple one. launchd announces a system service, which
++		 * only a program on the system volume may be: it is checked as what it is, like our other jobs, and not let through unchecked. */
++		if (lcd.launch_type == CS_LAUNCH_TYPE_SYSTEM_SERVICE && native_exec_is_stand_in(vp)) {
++		        lcd.launch_type = CS_LAUNCH_TYPE_NONE;
+ 		}
+ 
+ 		error = mac_error_select(

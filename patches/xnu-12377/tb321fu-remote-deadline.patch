@@ -1,0 +1,40 @@
+diff --git a/osfmk/arm64/tb321fu_watchdog.c b/osfmk/arm64/tb321fu_watchdog.c
+--- a/osfmk/arm64/tb321fu_watchdog.c
++++ b/osfmk/arm64/tb321fu_watchdog.c
+@@ -84,7 +84,7 @@
+ tb321fu_wdt_thread(__unused void *param, __unused wait_result_t wr)
+ {
+ 	uint64_t start = tb321fu_wdt_start;
+-	uint32_t deadline = tb321fu_wdt_deadline;
++	uint32_t deadline = __atomic_load_n(&tb321fu_wdt_deadline, __ATOMIC_RELAXED);
+ 	uint32_t hang = tb321fu_wdt_hang;
+ 	uint32_t pings = 0;
+ 	uint32_t seconds = tb321fu_wdt_seconds(start);
+@@ -104,11 +104,27 @@
+ 		next = seconds - seconds % TB321FU_WDT_PERIOD + TB321FU_WDT_PERIOD;
+ 		clock_delay_until(tb321fu_wdt_at(start, (hang > seconds && hang < next) ? hang : next));
+ 		seconds = tb321fu_wdt_seconds(start);
++		deadline = __atomic_load_n(&tb321fu_wdt_deadline, __ATOMIC_RELAXED);
+ 	}
+ 	printf("tb321fu watchdog: deadline %u s reached after %u pings, the watchdog bites within %u s\n",
+ 	    deadline, pings, TB321FU_WDT_TIMEOUT);
+ }
+ 
++/* Move the deadline to so many seconds from now, 0 to end now: the bite follows within 40 s. Returns the new deadline, 0 if refused. */
++uint32_t tb321fu_wdt_end_in(uint32_t seconds);
++uint32_t
++tb321fu_wdt_end_in(uint32_t seconds)
++{
++	uint32_t deadline;
++
++	if (tb321fu_wdt_start == 0 || seconds > TB321FU_WDT_DEADLINE_MAX) {
++		return 0;
++	}
++	deadline = tb321fu_wdt_seconds(tb321fu_wdt_start) + seconds;
++	__atomic_store_n(&tb321fu_wdt_deadline, deadline, __ATOMIC_RELAXED);
++	return deadline;
++}
++
+ __startup_func
+ static void
+ tb321fu_wdt_early_ping(void)

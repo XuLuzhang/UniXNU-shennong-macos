@@ -1,0 +1,43 @@
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -891,6 +891,30 @@
+ 	MAC_CHECK(proc_check_setregid, cred, rgid, egid);
+ 
+ 	return error;
++}
++
++/*
++ * The disk with Safari (the App cryptex): mounted read-only by the kernel, every block of it checked by the storage driver against Apple's
++ * hashes. launchd trusts only the system volume itself, where a Mac grafts this disk, so it does not call the helpers on it system services,
++ * and their own launch constraints then refuse them, every ten seconds.
++ */
++#include <sys/mount.h>
++extern int native_verified_block_root_authorized(dev_t);
++static bool
++on_app_cryptex(struct vnode *vp)
++{
++	mount_t mp = vp ? vnode_mount(vp) : NULL;
++	if (mp == NULL || !(vfs_flags(mp) & MNT_RDONLY) || strcmp(vfs_statfs(mp)->f_fstypename, "apfs") != 0 ||
++	    strcmp(vfs_statfs(mp)->f_mntonname, "/System/Volumes/Preboot/Cryptexes/App") != 0) {
++		return false;
++	}
++	vnode_t devvp = vfs_devvp(mp);
++	if (devvp == NULLVP) {
++		return false;
++	}
++	dev_t dev = vnode_specrdev(devvp);
++	vnode_put(devvp);
++	return native_verified_block_root_authorized(dev) != 0;
+ }
+ 
+ int
+@@ -963,6 +987,9 @@
+ 		if (psa != (struct _posix_spawnattr*)NULL) {
+ 		        lcd.launch_type = psa->psa_launch_type;
+ 		}
++		if (lcd.launch_type == CS_LAUNCH_TYPE_NONE && original_parent_id == 1 && on_app_cryptex(vp)) {
++		        lcd.launch_type = CS_LAUNCH_TYPE_SYSTEM_SERVICE;
++		}
+ 
+ 		error = mac_error_select(
+ 			hook(curp, original_parent_id, responsible_pid,

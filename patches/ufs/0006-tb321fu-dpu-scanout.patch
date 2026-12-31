@@ -1,0 +1,107 @@
+TB321FU: page tables for the display's own memory reads.
+
+dpu-scanout=1 reads what the boot loader left for the display's streams, dpu-scanout=2 also turns on translation for the display's bank.
+The splash reservation is mapped with 4 KiB pages, as limingerf/UniXNU-tb710fu and breezeczz/UniXNU-caihong map the same reservation of the
+same SoC; the bank is refused unless it looks as it did there.
+native_ufs_dpu_off gives the bank back before the watchdog resets the chip.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index af2f933..e60bd0a 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -303,6 +303,7 @@ static uint64_t *gDpuTables;
+ static uintptr_t gDpuCb;
+ static IOLock *gDpuLock;
+ static uintptr_t gDpuLiveCb;
++static uint32_t gDpuOld[6];                           // TTBR0 low and high, TCR2, TCR, MAIR, SCTLR before dpuEnable
+ // FSR fault bits (TF .. UUT, SS, MULTI); 0x600 is the format field.
+ constexpr uint32_t kDpuFaults = 0xc00001feU;
+ static void dpuClean (const void *start, size_t length)
+@@ -320,15 +321,30 @@ static bool dpuTlbFlush (uintptr_t cb)
+ }
+ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t oldSctlr)
+ {
+-  (void) smmu;
+-  const size_t bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
++  // TB321FU: the boot loader's splash memory gets its own 4 KiB pages (level 2 and 3 tables behind the window's) in place of a 1 GiB block, as
++  // the two other macOS boards of this SoC have it; a fetch past its end faults. Before that, the bank must look as those boards found it.
++  constexpr uint32_t splash = 0xd5100000U, splashEnd = splash + 0x2b00000U, splashFirst = splash & ~((1U << 21) - 1);
++  constexpr unsigned splashBlocks = (splashEnd - splashFirst + (1U << 21) - 1) >> 21, splashL2 = 2 + kDpuSlots * kDpuSlotTables;
++  const uint32_t group = native_ufs_dpu_smmu[4] & 0xffffU;
++  if (oldSctlr != 0xe0 || !(read32 (smmu, 0x1800 + 4 * bank) & 1) || (read32 (cb, 0x58) & kDpuFaults) || !(read32 (smmu, 0x28) & (1U << 12))) {
++    native_ufs_dpu_state = 0xdead0010U; return;
++  }
++  for (unsigned i = 0, groups = read32 (smmu, 0x20) & 255; i < groups && i < 128; ++i) {
++    const uint32_t route = read32 (smmu, 0xc00 + 4 * i);
++    if (i != group && (read32 (smmu, 0x800 + 4 * i) & 0x80000000U) && ((route >> 16) & 3) == 0 && (route & 255) == bank) {
++      native_ufs_dpu_state = 0xdead0011U; return;      // another device translates through this bank
++    }
++  }
++  const size_t bytes = (splashL2 + 1 + splashBlocks) * 4096;
+   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
+     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+     static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
+   gDpuLock = IOLockAlloc ();
+   if (!tables || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
+   uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()), *l2 = l1 + 512;
+-  const uint64_t pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
++  IOByteCount run = 0;
++  const uint64_t pa = tables->getPhysicalSegment (0, &run, kIOMemoryMapperNone);
++  if (!pa || (pa & 4095) || run < bytes) {native_ufs_dpu_state = 0xdead0012U; return;}
+   bzero (l1, bytes);
+   // Normal non-cacheable (attribute 0 = 0x44), not shareable, access flag, readable and writable at both privilege levels.
+   const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
+@@ -338,7 +354,14 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
+   (void) l2;
+   l1[0] = pa | 3;
+   l1[2] = 0x80000000ULL | attrs | 1;
+-  l1[3] = 0xc0000000ULL | attrs | 1;
++  l1[3] = (pa + splashL2 * 4096ULL) | 3;
++  for (unsigned i = 0; i < splashBlocks; ++i) {
++    l1[splashL2 * 512 + ((splashFirst >> 21) & 511) + i] = (pa + (splashL2 + 1 + i) * 4096ULL) | 3;
++    for (unsigned j = 0; j < 512; ++j) {
++      const uint32_t at = splashFirst + (i << 21) + j * 4096;
++      if (at >= splash && at < splashEnd) l1[(splashL2 + 1 + i) * 512 + j] = at | (3ULL << 53) | attrs | (1ULL << 7) | 3;
++    }
++  }
+   for (uint32_t t = 0; t < kDpuSlots * kDpuSlotTables; ++t) l1[(kDpuWindow >> 21) + t] = (pa + (2 + t) * 4096ULL) | 3;
+   dpuClean (l1, bytes);
+   const uint32_t old[5] = {read32 (cb, 0x20), read32 (cb, 0x24), read32 (cb, 0x10), read32 (cb, 0x30), read32 (cb, 0x38)};
+@@ -381,8 +404,25 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
+     undo (0xdead0005U); return;
+   }
+   gDpuTables = l1; gDpuCb = cb;
++  for (unsigned i = 0; i < 5; ++i) gDpuOld[i] = old[i];
++  gDpuOld[5] = oldSctlr;
+   native_ufs_dpu_state = 0x80000000U | bank;
+ }
++// The bank as the boot loader left it, before a reset. The caller has put the display back on the boot memory, which reads the same with
++// translation off.
++extern "C" bool native_ufs_dpu_off (void)
++{
++  if (!gDpuTables) return false;
++  IOLockLock (gDpuLock);
++  gDpuTables = nullptr; native_ufs_dpu_state = 0;
++  write32 (gDpuCb, 0x0, gDpuOld[5]);
++  __asm__ volatile ("dsb sy; isb" ::: "memory");
++  write32 (gDpuCb, 0x20, gDpuOld[0]); write32 (gDpuCb, 0x24, gDpuOld[1]); write32 (gDpuCb, 0x10, gDpuOld[2]);
++  write32 (gDpuCb, 0x30, gDpuOld[3]); write32 (gDpuCb, 0x38, gDpuOld[4]);
++  const bool synced = dpuTlbFlush (gDpuCb);
++  IOLockUnlock (gDpuLock);
++  return synced;
++}
+ static uintptr_t gExtraSmmu, gExtraCb;
+ static unsigned gExtraBank;
+ 
+@@ -1121,7 +1161,10 @@ static bool hostBringUp (const char **why)
+   uint32_t dpu = 0, scanout = 0;
+   PE_parse_boot_argn ("sheng-dpu", &dpu, sizeof (dpu));
+   PE_parse_boot_argn ("sheng-dpu-scanout", &scanout, sizeof (scanout));
+-  if (dpu >= 2 || scanout) {
++  // TB321FU: dpu-scanout=1 reads the display's streams, 2 also turns its translation on.
++  PE_parse_boot_argn ("dpu-scanout", &dpu, sizeof (dpu));
++  scanout = dpu == 2;
++  if (dpu) {
+     const uintptr_t s = gHost.smmu;
+     const uint32_t idr0 = read32 (s, 0x20), idr1 = read32 (s, 0x24);
+     const unsigned groups = (idr0 & 255) > 128 ? 128 : (idr0 & 255), banks = idr1 & 255;

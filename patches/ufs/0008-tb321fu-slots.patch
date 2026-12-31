@@ -1,0 +1,1812 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index e9f1dd0..a219e3f 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -25,6 +25,11 @@ extern const uint8_t verified_root_key[];
+ #include <libkern/c++/OSIterator.h>
+ #include <IOKit/IOBSD.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
++extern "C" {
++#include <kern/ast.h>
++}
++#include <sys/errno.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -1289,6 +1294,14 @@ static bool hostBringUp (const char **why)
+ }
+ }
+ 
++// Several commands at once, off until switched on.
++extern "C" {
++extern unsigned long gPhysBase, gPhysSize; bool ml_outside_memory_covers (uint64_t, uint64_t);   // arm_vm_init.c
++vm_map_address_t phystokv (uint64_t);                 // osfmk/arm/pmap/pmap.h
++IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *) __attribute__ ((weak_import));
++}
++#include "UfsSlotsHost.h"
++
+ namespace {
+ static uint32_t be32w (const uint8_t *at)
+ {
+@@ -1648,6 +1661,11 @@ extern "C" int native_ufs_log_sync (void)
+ extern "C" int native_ufs_log_panic (void)
+ {
+   gHostPanic = true;
++  // What the slots sent before the panic ends first: the old way refuses a controller that is not idle.
++  if (gUfs.list && !gHost.poisoned) {
++    hostWrite (0x24, 0);
++    for (unsigned tries = 0; tries < 200000 && read32 (gHost.hc, 0x58); tries++) IODelay (10);
++  }
+   return gLogRegionBlocks != 0;
+ }
+ 
+@@ -1666,6 +1684,8 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+   return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
+ }
+ 
++#include "UfsSlotsSwitch.h"
++
+ // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
+ // UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
+ // the virtio path.
+@@ -1676,6 +1696,10 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+   char label[32] = {};
+   uint8_t *bounce = nullptr;
+   IOLock *windowLock = nullptr;
++  // More of both, so that readers of one window need not wait for each other's read and hash while the slots are on.
++  static constexpr unsigned kLanes = 3;
++  uint8_t *laneBounce[kLanes] = {};
++  IOLock *laneLock[kLanes] = {};
+   bool online = false;
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+   struct vr_view verified = {};
+@@ -1772,6 +1796,10 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
+   if (!bounce) {
+     return false;
+   }
++  for (unsigned lane = 0; lane < kLanes; ++lane) {   // a lane that is missing is not used
++    laneBounce[lane] = static_cast<uint8_t *> (IOMalloc (kDataMax));
++    laneLock[lane] = IOLockAlloc ();
++  }
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+   // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
+   // policy; without a matching policy the device is never published.
+@@ -1985,13 +2013,23 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+   if (!online) {
+     return kIOReturnNotReady;
+   }
++  IOLock *mutex = windowLock;
++  uint8_t *own = bounce;
++  bool held = false;
++  for (unsigned lane = 0; lane < kLanes && !held && gUfsWorld.isNew (); ++lane) {
++    if (!laneBounce[lane] || !laneLock[lane] || !IOLockTryLock (laneLock[lane])) continue;
++    mutex = laneLock[lane];
++    own = laneBounce[lane];
++    held = true;
++  }
+   struct Operations {
+     IOLock *mutex;
+     IOMemoryDescriptor *buffer;
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+     const vr_view *view;
+ #endif
+-    void lock () { IOLockLock (mutex); }
++    bool held;
++    void lock () { if (!held) IOLockLock (mutex); }
+     void unlock () { IOLockUnlock (mutex); }
+     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
+       uint64_t t0 = timerTicks ();
+@@ -2026,12 +2064,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+       if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
+       return copied;
+     }
+-  } operations = { windowLock, buffer
++  } operations = { mutex, buffer
+ #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+     , &verified
+ #endif
++    , held
+   };
+-  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
++  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, own);
+   IOReturn result = outcome.status;
+   uint64_t done = outcome.done;
+   if (result != kIOReturnSuccess) {
+@@ -2055,6 +2094,12 @@ void NativeUfsBlock::free ()
+     IOFree (bounce, kDataMax);
+     bounce = nullptr;
+   }
++  for (unsigned lane = 0; lane < kLanes; ++lane) {
++    if (laneBounce[lane]) IOFree (laneBounce[lane], kDataMax);
++    if (laneLock[lane]) IOLockFree (laneLock[lane]);
++    laneBounce[lane] = nullptr;
++    laneLock[lane] = nullptr;
++  }
+   if (windowLock) {
+     IOLockFree (windowLock);
+     windowLock = nullptr;
+diff --git a/UfsSlots.h b/UfsSlots.h
+new file mode 100644
+index 0000000..d69d91d
+--- /dev/null
++++ b/UfsSlots.h
+@@ -0,0 +1,502 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Several transfer requests at once, beside RootCommands.h, whose single request (slot 0, one at a time) stays as it is for bring-up, for
++// panics and as the way back. The ideas of the slot pool and of data moved without a copy come from UniXNU's ShengUfs main branch (same
++// licence); the code is new.
++//
++// Two worlds that never run together (UfsWorld): in the old one only RootCommands.h touches the controller, in the other only this
++// file. Changing over waits until no command of either is left. Both use the same request list; this file leaves entry 0 alone and uses
++// the entries 2, 4 .. 30, one 64-byte cache line each.
++//
++// Rules, each of them checked by tests/UfsSlots.cpp against a model of the controller:
++//  - a write is refused unless Port::window holds all of it, checked again for every command as it is built;
++//  - two commands that touch the same block, one of them a write, are never with the device together;
++//  - SYNCHRONIZE CACHE is sent only when every write before it has completed, and no write starts until it has;
++//  - a slot is reused only after its doorbell bit is clear and its status was written. A timeout, a controller error or a malformed
++//    answer ends all slots for good: the controller is stopped before any caller gets its memory back, and if it does not stop, the
++//    system does;
++//  - memory the controller reads or writes is cleaned before the doorbell, and what it wrote is read only after an invalidate.
++//
++// Port: reg, regWrite (ordered), now, after (deadline in us), delay (us), clean, invalidate (kernel addresses), cleanPhys, invalidatePhys,
++//       reachable (physical), lock, unlock, sleep (on lock), wakeAll, writersEnter, writersLeave, flushEnter, flushLeave, oneEnter,
++//       oneLeave, pause (slot, bit, started, interrupts), wake (slot), window, failed, stop, die, mismatch.
++// Memory: segment (offset, &length) -> physical address or 0; read (offset, to, n), write (offset, from, n) -> done;
++//       same (offset, data, n).
++#pragma once
++
++enum : uint32_t {
++  kUfsSlots = 15,
++  kUfsBounceBlocks = 32,    // the largest transfer of the old path
++  kUfsDirectBlocks = 64,    // a read without a copy; a write stays at 32
++  kUfsPrdBytes = 131072,
++  kUfsPrds = 64,
++  kUfsPerCall = 8,          // slots one request may hold, so that a long one leaves room for others
++  kUfsUcdBytes = 4096,
++  kUfsReadUs = 10000000, kUfsWriteUs = 15000000, kUfsSyncUs = 30000000,
++  kUfsTries = 200,
++};
++enum : uint32_t { kUfsWhyNone, kUfsWhyTimeout, kUfsWhyFatal, kUfsWhyStatus, kUfsWhyAnswer, kUfsWhyBusy };
++
++struct UfsPiece { uint64_t lba, at; uint32_t blocks; };   // `at`: byte offset in the request's memory
++
++struct UfsSlot {
++  uint8_t *ucd = nullptr, *bounce = nullptr;
++  uint64_t ucdPhys = 0, bouncePhys[kUfsBounceBlocks] = {};
++  // Under the pool lock: what the slot covers, for the overlap rule.
++  uint64_t lba = 0;
++  uint32_t blocks = 0;
++  uint8_t lun = 0;
++  bool write = false;
++  // The owner's.
++  uint64_t at = 0, deadline = 0;
++  uint32_t bytes = 0, prds = 0, tries = 0;
++  bool direct = false, fua = false;
++};
++
++struct UfsSlotStats { uint64_t commands, direct, copied, retries, flushes, verified, irqs, idleIrqs; uint32_t deepest; };
++
++template <class Port> struct UfsSlots {
++  Port port;
++  uint8_t *list = nullptr;                 // the request list of the old path
++  UfsSlot slot[kUfsSlots];
++  uint32_t taken = 0;                      // under the pool lock
++  uint32_t rung = 0, why = 0, stopped = 0, interrupts = 0, quiet = 0;   // atomic. stopped: 1 confirmed, 2 not
++  UfsSlotStats stats = {};
++
++  static constexpr uint32_t kAll = (1U << kUfsSlots) - 1;
++  static unsigned entry (unsigned s) { return 2 * s + 2; }
++  static uint32_t bit (unsigned s) { return 1U << entry (s); }
++  uint8_t *utrd (unsigned s) { return list + 32 * entry (s); }
++  static void count (uint64_t &what, uint64_t n = 1) { __atomic_fetch_add (&what, n, __ATOMIC_RELAXED); }
++  bool dead () const { return __atomic_load_n (&why, __ATOMIC_ACQUIRE) != 0; }
++
++  // ---- the pool ----
++  bool overlaps (uint8_t lun, uint64_t lba, uint32_t blocks, bool write) const
++  {
++    for (unsigned s = 0; s < kUfsSlots; ++s) {
++      const UfsSlot &other = slot[s];
++      if ((taken >> s & 1) && other.blocks && blocks && other.lun == lun && (write || other.write) &&
++          lba < other.lba + other.blocks && other.lba < lba + blocks) return true;
++    }
++    return false;
++  }
++  // A slot for this range, -1 when there is none now and the caller may not wait, -2 when the controller is lost.
++  int take (uint8_t lun, uint64_t lba, uint32_t blocks, bool write, bool mayWait)
++  {
++    int got = -1;
++    port.lock ();
++    for (;;) {
++      if (dead ()) { got = -2; break; }
++      const uint32_t open = ~taken & kAll;
++      if (open && !overlaps (lun, lba, blocks, write)) {
++        got = __builtin_ctz (open);
++        taken |= 1U << got;
++        UfsSlot &s = slot[got];
++        s.lun = lun; s.lba = lba; s.blocks = blocks; s.write = write;
++        const uint32_t depth = static_cast<uint32_t> (__builtin_popcount (taken));
++        if (depth > stats.deepest) stats.deepest = depth;
++        break;
++      }
++      if (!mayWait) break;
++      port.sleep ();
++    }
++    port.unlock ();
++    return got;
++  }
++  void give (unsigned s)
++  {
++    port.lock ();
++    taken &= ~(1U << s);
++    port.wakeAll ();
++    port.unlock ();
++  }
++
++  // ---- the end of all slots ----
++  void quarantine (uint32_t reason, unsigned s)
++  {
++    uint32_t none = 0;
++    if (!__atomic_compare_exchange_n (&why, &none, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++    port.failed (reason, slot[s].lba, slot[s].blocks, slot[s].write);
++    __atomic_store_n (&stopped, port.stop () ? 1U : 2U, __ATOMIC_RELEASE);
++    port.lock ();
++    port.wakeAll ();
++    port.unlock ();
++    for (unsigned k = 0; k < kUfsSlots; ++k) port.wake (k);
++  }
++  // Only after this may a caller of a lost command have its memory back.
++  void settle (const UfsSlot &s)
++  {
++    uint32_t state;
++    while (!(state = __atomic_load_n (&stopped, __ATOMIC_ACQUIRE))) port.delay (10);
++    if (state != 1 && s.direct) port.die ("the controller did not stop and still owns a request's memory");
++  }
++
++  // ---- one command ----
++  uint32_t *prdt (UfsSlot &s) { return reinterpret_cast<uint32_t *> (s.ucd + kPrdtOffset); }
++  void addPrd (UfsSlot &s, uint64_t phys, uint32_t length)
++  {
++    uint32_t *p = prdt (s) + 4 * s.prds++;
++    p[0] = static_cast<uint32_t> (phys); p[1] = static_cast<uint32_t> (phys >> 32); p[2] = 0; p[3] = length - 1;
++  }
++  // The request's own pages, if every one is a whole page the controller reaches.
++  template <class Memory> bool useDirect (UfsSlot &s, Memory &memory, uint64_t at, uint32_t bytes)
++  {
++    s.prds = 0;
++    for (uint32_t done = 0; done < bytes;) {
++      uint64_t length = 0;
++      const uint64_t phys = memory.segment (at + done, &length);
++      if (length > bytes - done) length = bytes - done;
++      if (length > kUfsPrdBytes) length = kUfsPrdBytes;
++      length &= ~uint64_t (4095);
++      if (!phys || (phys & 4095) || !length || s.prds == kUfsPrds || !port.reachable (phys, length)) return false;
++      addPrd (s, phys, static_cast<uint32_t> (length));
++      done += static_cast<uint32_t> (length);
++    }
++    s.direct = true;
++    return true;
++  }
++  void useBounce (UfsSlot &s, uint32_t bytes)
++  {
++    s.prds = 0;
++    s.direct = false;
++    for (uint32_t done = 0; done < bytes; done += 4096) addPrd (s, s.bouncePhys[done / 4096], 4096);
++  }
++  template <class Each> void eachPrd (UfsSlot &s, Each each)
++  {
++    const uint32_t *p = prdt (s);
++    for (uint32_t k = 0; k < s.prds; ++k, p += 4) each (uint64_t (p[0]) | uint64_t (p[1]) << 32, p[3] + 1);
++  }
++
++  // The data areas are chosen (useDirect, useBounce) and filled. direction: 0 none, 1 to the device, 2 from it.
++  bool send (unsigned index, unsigned direction)
++  {
++    UfsSlot &s = slot[index];
++    const uint32_t blocks = s.bytes / 4096;
++    // The one place that rings for a write. Window and unit again, whatever the callers checked.
++    if (direction == 1 && (s.lun != 0 || !blocks || !port.window (s.lba, blocks))) port.die ("a write outside the windows was built");
++    memset (s.ucd, 0, kPrdtOffset);
++    uint8_t *cdb = s.ucd + 16;
++    s.ucd[0] = 0x01;
++    s.ucd[1] = direction == 2 ? 0x40 : direction == 1 ? 0x20 : 0;
++    s.ucd[2] = s.lun;
++    s.ucd[3] = static_cast<uint8_t> (entry (index));
++    putBe32 (s.ucd + 12, s.bytes);
++    cdb[0] = direction == 2 ? 0x28 : direction == 1 ? 0x2a : 0x35;
++    if (direction) {
++      cdb[1] = direction == 1 && s.fua ? 0x08 : 0;
++      putBe32 (cdb + 2, static_cast<uint32_t> (s.lba));
++      cdb[7] = static_cast<uint8_t> (blocks >> 8);
++      cdb[8] = static_cast<uint8_t> (blocks);
++    }
++    uint32_t *words = reinterpret_cast<uint32_t *> (utrd (index));
++    words[0] = 0x11000000U | (direction << 25);          // SCSI, interrupt on completion
++    words[1] = 0; words[3] = 0;
++    __atomic_store_n (&words[2], 0x0fU, __ATOMIC_RELAXED);
++    words[4] = static_cast<uint32_t> (s.ucdPhys);
++    words[5] = static_cast<uint32_t> (s.ucdPhys >> 32);
++    words[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);
++    words[7] = s.prds | ((kPrdtOffset >> 2) << 16);
++    if (s.direct) eachPrd (s, [&] (uint64_t phys, uint32_t n) { port.cleanPhys (phys, n); });
++    else if (s.bytes) port.clean (s.bounce, s.bytes);
++    port.clean (s.ucd, kPrdtOffset + s.prds * 16);
++    port.clean (utrd (index), 32);
++    if (port.reg (0x58) & bit (index)) { quarantine (kUfsWhyBusy, index); return false; }
++    if (dead ()) return false;
++    s.deadline = port.after (direction == 2 ? kUfsReadUs : direction == 1 ? kUfsWriteUs : kUfsSyncUs);
++    count (stats.commands);
++    __atomic_fetch_or (&rung, bit (index), __ATOMIC_RELEASE);
++    port.regWrite (0x58, bit (index));
++    return true;
++  }
++
++  // True: completed, the answer is readable. False: the controller is lost and stopped.
++  bool wait (unsigned index)
++  {
++    const uint64_t started = port.now ();
++    const uint32_t mine = bit (index);
++    for (;;) {
++      const bool late = port.now () >= slot[index].deadline;   // before the last look
++      if (!(port.reg (0x58) & mine)) {
++        port.invalidate (utrd (index), 32);
++        const uint32_t status = __atomic_load_n (reinterpret_cast<uint32_t *> (utrd (index) + 8), __ATOMIC_ACQUIRE) & 0xff;
++        // A clear doorbell without a status is no completion: a stopped controller clears it too.
++        if (status == 0) {
++          __atomic_fetch_and (&rung, ~mine, __ATOMIC_RELEASE);
++          port.invalidate (slot[index].ucd + kRspOffset, kPrdtOffset - kRspOffset);
++          return true;
++        }
++        if (status != 15) quarantine (kUfsWhyStatus, index);
++      }
++      if (dead ()) break;
++      if (port.reg (0x20) & kUfsFatalStatus) { quarantine (kUfsWhyFatal, index); break; }
++      if (late) { quarantine (kUfsWhyTimeout, index); break; }
++      port.pause (index, mine, started, __atomic_load_n (&interrupts, __ATOMIC_ACQUIRE) != 0);
++    }
++    settle (slot[index]);
++    return false;
++  }
++
++  enum class Answer { Good, Again, Bad, Malformed };
++  Answer answer (unsigned index)
++  {
++    const UfsSlot &s = slot[index];
++    const uint8_t *rsp = s.ucd + kRspOffset;
++    const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
++    if (rsp[0] != 0x21 || rsp[3] != entry (index) || rsp[2] != s.lun || rsp[8] || length > 512 - 32) return Answer::Malformed;
++    unsigned key = 0;
++    if (length) {
++      const unsigned sense = (unsigned (rsp[32]) << 8) | rsp[33];
++      if (length < 2 || sense > length - 2) return Answer::Malformed;
++      if (sense >= 4) key = (rsp[34] & 0x7f) >= 0x72 ? rsp[35] & 15 : rsp[36] & 15;
++    }
++    if (rsp[6]) return Answer::Bad;
++    if (!rsp[7]) return (rsp[1] & 0x60) || loadBe32 (rsp + 12) ? Answer::Malformed : Answer::Good;
++    // BUSY, TASK SET FULL, and a unit attention: the command was not carried out.
++    if (rsp[7] == 0x08 || rsp[7] == 0x28 || (rsp[7] == 0x02 && key == 6)) return Answer::Again;
++    return Answer::Bad;
++  }
++
++  // Waits for a command already sent, sends it again where the device asked for that. Its memory is the caller's again on return.
++  IOReturn complete (unsigned index, unsigned direction)
++  {
++    UfsSlot &s = slot[index];
++    for (;;) {
++      if (!wait (index)) return kIOReturnNotReady;
++      switch (answer (index)) {
++      case Answer::Good:
++        return kIOReturnSuccess;
++      case Answer::Bad:
++        return kIOReturnIOError;
++      case Answer::Malformed:
++        quarantine (kUfsWhyAnswer, index);
++        settle (s);
++        return kIOReturnNotReady;
++      case Answer::Again:
++        if (++s.tries > kUfsTries) return kIOReturnIOError;
++        count (stats.retries);
++        port.delay (s.tries < 10 ? 100 : 5000);
++        if (!send (index, direction)) { settle (s); return kIOReturnNotReady; }
++      }
++    }
++  }
++
++  // ---- a request ----
++  // Reads a write back and compares. A page that differs is written once more from a copy, one at a time, and must then agree.
++  template <class Memory> IOReturn proveWrite (unsigned index, Memory &memory)
++  {
++    UfsSlot &s = slot[index];
++    count (stats.verified);
++    useBounce (s, s.bytes);
++    IOReturn result = send (index, 2) ? complete (index, 2) : (settle (s), kIOReturnNotReady);
++    if (result != kIOReturnSuccess) return result;
++    port.invalidate (s.bounce, s.bytes);
++    if (memory.same (s.at, s.bounce, s.bytes)) return kIOReturnSuccess;
++    port.mismatch (s.lba, s.bytes / 4096);
++    uint8_t *copy = port.proofEnter ();
++    if (memory.read (s.at, copy, s.bytes) != s.bytes) result = kIOReturnIOError;
++    if (result == kIOReturnSuccess) {
++      memcpy (s.bounce, copy, s.bytes);
++      result = send (index, 1) ? complete (index, 1) : (settle (s), kIOReturnNotReady);
++    }
++    if (result == kIOReturnSuccess) result = send (index, 2) ? complete (index, 2) : (settle (s), kIOReturnNotReady);
++    if (result == kIOReturnSuccess) {
++      port.invalidate (s.bounce, s.bytes);
++      if (memcmp (s.bounce, copy, s.bytes)) result = kIOReturnIOError;
++    }
++    port.proofLeave ();
++    return result;
++  }
++
++  template <class Memory> IOReturn finish (unsigned index, Memory &memory, bool prove)
++  {
++    UfsSlot &s = slot[index];
++    IOReturn result = complete (index, s.write ? 1 : 2);
++    if (result == kIOReturnNotReady) return result;   // lost: the slot is never used again
++    if (!s.write && s.direct) eachPrd (s, [&] (uint64_t phys, uint32_t n) { port.invalidatePhys (phys, n); });
++    if (result == kIOReturnSuccess && !s.write && !s.direct) {
++      port.invalidate (s.bounce, s.bytes);
++      if (memory.write (s.at, s.bounce, s.bytes) != s.bytes) result = kIOReturnIOError;
++    }
++    if (result == kIOReturnSuccess && s.write && prove) {
++      result = proveWrite (index, memory);
++      if (result == kIOReturnNotReady) return result;
++    }
++    give (index);
++    return result;
++  }
++
++  struct Options { bool write, fua, prove, one, direct; uint32_t limit; };
++
++  // Moves all pieces and returns when none of its commands is left. Success only if every one of them succeeded.
++  template <class Memory>
++  IOReturn transfer (Memory &memory, uint8_t lun, const UfsPiece *pieces, uint32_t pieceCount, Options o)
++  {
++    for (uint32_t k = 0; k < pieceCount; ++k) {
++      const UfsPiece &p = pieces[k];
++      if (!p.blocks || p.lba > 0xffffffffULL || p.blocks - 1 > 0xffffffffULL - p.lba) return kIOReturnBadArgument;
++      if (o.write && (lun != 0 || !port.window (p.lba, p.blocks))) return kIOReturnBadArgument;
++    }
++    if (o.write) port.writersEnter ();
++    if (o.write && o.one) port.oneEnter ();
++    if (o.one || !o.limit) o.limit = 1;
++    if (o.limit > kUfsSlots) o.limit = kUfsSlots;
++    uint8_t mine[kUfsSlots];
++    uint32_t first = 0, held = 0, piece = 0, within = 0;
++    IOReturn result = kIOReturnSuccess;
++    for (;;) {
++      if (result == kIOReturnSuccess && piece < pieceCount && held < o.limit) {
++        const UfsPiece &p = pieces[piece];
++        uint32_t blocks = p.blocks - within;
++        const uint32_t most = !o.direct || o.write ? kUfsBounceBlocks : kUfsDirectBlocks;
++        if (blocks > most) blocks = most;
++        const uint64_t lba = p.lba + within, at = p.at + uint64_t (within) * 4096;
++        // Waiting for a slot or for an overlapping command while holding some could wait for itself: then finish an own one first.
++        const int got = take (lun, lba, blocks, o.write, held == 0);
++        if (got == -2) { result = kIOReturnNotReady; continue; }
++        if (got >= 0) {
++          const unsigned index = static_cast<unsigned> (got);
++          UfsSlot &s = slot[index];
++          s.at = at; s.tries = 0; s.fua = o.fua; s.direct = false;
++          s.bytes = blocks * 4096;
++          if (o.direct && useDirect (s, memory, at, s.bytes)) {
++            count (stats.direct);
++          } else {
++            if (blocks > kUfsBounceBlocks) blocks = kUfsBounceBlocks;
++            s.bytes = blocks * 4096;
++            useBounce (s, s.bytes);
++            count (stats.copied);
++            if (o.write && memory.read (at, s.bounce, s.bytes) != s.bytes) {
++              give (index);
++              result = kIOReturnIOError;
++              continue;
++            }
++          }
++          if (!send (index, o.write ? 1 : 2)) { settle (s); result = kIOReturnNotReady; continue; }
++          mine[(first + held++) % kUfsSlots] = static_cast<uint8_t> (index);
++          within += blocks;
++          if (within == p.blocks) { ++piece; within = 0; }
++          continue;
++        }
++      }
++      if (!held) break;
++      const unsigned index = mine[first];
++      first = (first + 1) % kUfsSlots;
++      --held;
++      const IOReturn one = finish (index, memory, o.prove);
++      if (one != kIOReturnSuccess && result == kIOReturnSuccess) result = one;
++    }
++    if (o.write && o.one) port.oneLeave ();
++    if (o.write) port.writersLeave ();
++    return result;
++  }
++
++  IOReturn flush (void)
++  {
++    port.flushEnter ();        // every write before this has completed, none starts until flushLeave
++    IOReturn result = kIOReturnNotReady;
++    const int got = take (0, 0, 0, false, true);
++    if (got >= 0) {
++      const unsigned index = static_cast<unsigned> (got);
++      UfsSlot &s = slot[index];
++      s.bytes = s.prds = s.tries = 0;
++      s.direct = s.fua = false;
++      count (stats.flushes);
++      if (send (index, 0)) result = complete (index, 0);
++      else settle (s);
++      if (result != kIOReturnNotReady) give (index);
++    }
++    port.flushLeave ();
++    return result;
++  }
++
++  // The completion interrupt. It only wakes; every waiter looks at the controller itself.
++  void interrupt (void)
++  {
++    if (port.reg (0x20) & 1) {
++      port.regWrite (0x20, 1);
++      __atomic_store_n (&quiet, 0, __ATOMIC_RELAXED);
++      count (stats.irqs);
++    } else {
++      count (stats.idleIrqs);
++      if (__atomic_add_fetch (&quiet, 1, __ATOMIC_RELAXED) > 1000) {   // not ours, and it does not stop: go on by polling
++        __atomic_store_n (&interrupts, 0, __ATOMIC_RELEASE);
++        port.regWrite (0x24, 0);
++      }
++    }
++    uint32_t done = __atomic_load_n (&rung, __ATOMIC_ACQUIRE) & ~port.reg (0x58);
++    for (; done; done &= done - 1) port.wake ((static_cast<unsigned> (__builtin_ctz (done)) - 2) / 2);
++  }
++};
++
++// Who may use the controller now. One word: the callers inside, the world, and a change under way.
++struct UfsWorld {
++  static constexpr uint32_t kNew = 1U << 30, kChanging = 1U << 31, kInside = kNew - 1;
++  uint32_t word = 0;
++  // Returns whether it is the new world.
++  template <class Nap> bool enter (Nap nap)
++  {
++    for (;;) {
++      uint32_t seen = __atomic_load_n (&word, __ATOMIC_ACQUIRE);
++      if (seen & kChanging) { nap (); continue; }
++      if (__atomic_compare_exchange_n (&word, &seen, seen + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return (seen & kNew) != 0;
++    }
++  }
++  void leave (void) { __atomic_fetch_sub (&word, 1, __ATOMIC_ACQ_REL); }
++  bool isNew (void) const { return (__atomic_load_n (&word, __ATOMIC_ACQUIRE) & kNew) != 0; }
++  // One caller at a time. Holds new callers back, waits for those inside, then `ready` decides; false leaves the world as it was.
++  template <class Nap, class Ready> bool change (bool toNew, uint32_t naps, Nap nap, Ready ready)
++  {
++    __atomic_fetch_or (&word, kChanging, __ATOMIC_ACQ_REL);
++    while ((__atomic_load_n (&word, __ATOMIC_ACQUIRE) & kInside) && naps) { nap (); --naps; }
++    const bool ok = !(__atomic_load_n (&word, __ATOMIC_ACQUIRE) & kInside) && ready ();
++    if (ok) __atomic_store_n (&word, toNew ? kNew : 0, __ATOMIC_RELEASE);   // nobody is inside and nobody could enter
++    else __atomic_fetch_and (&word, ~kChanging, __ATOMIC_ACQ_REL);
++    return ok;
++  }
++};
++
++// Reads the same blocks the old way, the new way and the old way again. Blocks that changed in between say nothing and are left out;
++// any other difference fails. Nothing is written. Ops: pick (&lba, &blocks) a random place; fresh () before every read into `now`;
++//   old (lba, blocks, to); now (pieces, count, copied, interrupts): the new way, with nobody else on the controller, into the memory at
++//   `seen (copied)`. Others keep the old way until the check has passed.
++struct UfsCheckResult { uint32_t same, plain, changed, wrong; uint64_t wrongLba; bool failed; };
++enum : uint32_t { kUfsCheckBlocks = 512, kUfsCheckPieces = 48 };
++
++template <class Ops>
++static UfsCheckResult ufsCheck (Ops &ops, uint32_t rounds, uint8_t *before, uint8_t *after)
++{
++  UfsCheckResult r = {0, 0, 0, 0, 0, false};
++  for (uint32_t round = 0; round < rounds && !r.failed && !r.wrong; ++round) {
++    UfsPiece piece[kUfsCheckPieces];
++    uint32_t count = 0, blocks = 0;
++    while (count < kUfsCheckPieces && blocks < kUfsCheckBlocks) {
++      UfsPiece &p = piece[count];
++      ops.pick (&p.lba, &p.blocks);
++      if (p.blocks > kUfsCheckBlocks - blocks) p.blocks = kUfsCheckBlocks - blocks;
++      p.at = uint64_t (blocks) * 4096;
++      blocks += p.blocks;
++      ++count;
++    }
++    const bool copied = round & 1;
++    ops.fresh (copied);
++    for (uint32_t k = 0; k < count && !r.failed; ++k) r.failed = !ops.old (piece[k].lba, piece[k].blocks, before + piece[k].at);
++    if (!r.failed) r.failed = !ops.now (piece, count, copied, round % 3 != 2);
++    for (uint32_t k = 0; k < count && !r.failed; ++k) r.failed = !ops.old (piece[k].lba, piece[k].blocks, after + piece[k].at);
++    if (r.failed) break;
++    const uint8_t *seen = ops.seen (copied);
++    for (uint32_t k = 0; k < count; ++k) {
++      for (uint32_t b = 0; b < piece[k].blocks; ++b) {
++        const uint64_t at = piece[k].at + uint64_t (b) * 4096;
++        if (memcmp (before + at, after + at, 4096)) { ++r.changed; continue; }
++        if (memcmp (before + at, seen + at, 4096)) { if (!r.wrong++) r.wrongLba = piece[k].lba + b; continue; }
++        ++r.same;
++        if (!memcmp (before + at, before + at + 8, 4096 - 8)) ++r.plain;   // one value throughout proves little
++      }
++    }
++  }
++  return r;
++}
++// Enough blocks agreed, and enough of them had content of their own.
++static bool ufsCheckPassed (const UfsCheckResult &r)
++{
++  return !r.failed && !r.wrong && r.same >= kUfsCheckBlocks && r.same - r.plain >= r.same / 8 && r.changed <= r.same / 4;
++}
+diff --git a/UfsSlotsHost.h b/UfsSlotsHost.h
+new file mode 100644
+index 0000000..96694e4
+--- /dev/null
++++ b/UfsSlotsHost.h
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// UfsSlots.h in the kernel: its port, the modes, and the ways in for every caller that comes after bring-up. Included once, inside
++// NativeUfs.cpp after hostBringUp and the store's geometry.
++//
++// Modes (sysctl kern.tb321fu_ufs, or the boot argument ufsq; without either kUfsStartMode):
++//   0  the old way: one command at a time, for everything
++//   1  reads in parallel; writes one at a time, each complete before the next
++//   2  writes in parallel too, and each read back and compared before it is reported done
++//   3  reads and writes in parallel
++// The first change to 1 or more in a boot runs the read check (ufsCheck); if that does not pass, 0 stays.
++#include "UfsSlots.h"
++
++namespace {
++constexpr uint32_t kUfsStartMode = 0;
++constexpr uint32_t kUfsIntid = 265 + 32;      // ufshc@1d84000 interrupts <0 0x109 4>: SPI 265, level
++constexpr uint32_t kUfsCheckRounds = 48;
++uint32_t gUfsMode = 0, gUfsBusy = 0, gUfsChecked = 0, gUfsMismatches = 0, gUfsIrqState = 0, gUfsEnding = 0, gUfsRestless = 0;
++uint32_t gUfsSpinUs = 60;                     // a wait polls this long before it sleeps
++uint64_t gUfsAddressEnd = 0;                  // what the SMMU's bypass bank passes on
++UfsCheckResult gUfsCheck = {};
++uint32_t gUfsEvent[kUfsSlots];               // only their addresses: what a slot's waiter sleeps on
++
++static bool ufsMayBlock (void) { return !gHostPanic && preemption_enabled (); }
++
++static void ufsNap (void)
++{
++  if (ufsMayBlock ()) IOSleep (1);
++  else IODelay (100);
++}
++
++struct UfsPort {
++  IOLock *pool = nullptr, *one = nullptr, *proof = nullptr;
++  IORWLock *writers = nullptr;
++  uint8_t *proofPage = nullptr;
++
++  uint32_t reg (unsigned offset) { return read32 (gHost.hc, offset); }
++  void regWrite (unsigned offset, uint32_t value) { hostWrite (offset, value); }
++  uint64_t now (void) { return mach_absolute_time (); }
++  uint64_t after (uint32_t us) { uint64_t at; clock_interval_to_deadline (us, kMicrosecondScale, &at); return at; }
++  void delay (uint32_t us)
++  {
++    if (us >= 1000 && ufsMayBlock ()) IOSleep (us / 1000);
++    else IODelay (us);
++  }
++  void clean (const void *start, size_t length) { cacheCivac (start, length); }
++  void invalidate (const void *start, size_t length) { cacheInvalidate (start, length); }
++  // This kernel takes DMA for coherent, so its own cache operations do nothing: the lines are maintained here, through the kernel's
++  // window on physical memory, page by page because that window is only linear within a page as far as this file knows.
++  void cleanPhys (uint64_t phys, uint32_t length)
++  {
++    for (; length; phys += 4096, length -= 4096) cacheCivac (reinterpret_cast<const void *> (phystokv (phys)), 4096);
++  }
++  void invalidatePhys (uint64_t phys, uint32_t length)
++  {
++    for (; length; phys += 4096, length -= 4096) cacheInvalidate (reinterpret_cast<const void *> (phystokv (phys)), 4096);
++  }
++  bool reachable (uint64_t phys, uint64_t length)
++  {
++    return ((phys >= gPhysBase && length <= gPhysSize && phys - gPhysBase <= gPhysSize - length) || ml_outside_memory_covers (phys, length)) && phys + length <= gUfsAddressEnd;
++  }
++  void lock (void) { IOLockLock (pool); }
++  void unlock (void) { IOLockUnlock (pool); }
++  void sleep (void) { IOLockSleep (pool, this, THREAD_UNINT); }
++  void wakeAll (void) { IOLockWakeup (pool, this, false); }
++  void writersEnter (void) { IORWLockRead (writers); }
++  void writersLeave (void) { IORWLockUnlock (writers); }
++  void flushEnter (void) { IORWLockWrite (writers); }
++  void flushLeave (void) { IORWLockUnlock (writers); }
++  void oneEnter (void) { IOLockLock (one); }
++  void oneLeave (void) { IOLockUnlock (one); }
++  uint8_t *proofEnter (void) { IOLockLock (proof); return proofPage; }
++  void proofLeave (void) { IOLockUnlock (proof); }
++
++  // Between two looks at the doorbell. First polls, then sleeps until the completion interrupt or for 1 ms (50 us without interrupts), so a
++  // lost interrupt costs a moment and nothing else. The doorbell is looked at once more after the thread is on the wait queue.
++  void pause (unsigned index, uint32_t bit, uint64_t started, bool interrupts)
++  {
++    if (!ufsMayBlock ()) { IODelay (2); return; }
++    uint64_t spin;
++    nanoseconds_to_absolutetime (uint64_t (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED)) * 1000, &spin);
++    if (mach_absolute_time () - started < spin && !(*ast_pending () & AST_PREEMPTION)) {
++      for (unsigned k = 0; k < 32; ++k) __asm__ volatile ("yield");
++      return;
++    }
++    assert_wait_timeout (&gUfsEvent[index], THREAD_UNINT, interrupts ? 1000 : 50, NSEC_PER_USEC);
++    if (!(reg (0x58) & bit)) { clear_wait (current_thread (), THREAD_AWAKENED); return; }
++    thread_block (THREAD_CONTINUE_NULL);
++  }
++  void wake (unsigned index) { thread_wakeup (&gUfsEvent[index]); }
++
++  bool window (uint64_t lba, uint32_t blocks) { return hostInWindow (lba, blocks); }
++  void failed (uint32_t why, uint64_t lba, uint32_t blocks, bool write)
++  {
++    gHost.ready = false;
++    gHost.poisoned = true;
++    recordTransport (why == kUfsWhyTimeout ? kIOReturnTimeout : kIOReturnIOError, 15);
++    IOLog ("tb321fu ufs: controller given up, reason %u, %s of %u blocks at %llu, doorbell 0x%08x IS 0x%08x HCS 0x%08x\n", why,
++           write ? "write" : "read", blocks, static_cast<unsigned long long> (lba), reg (0x58), reg (0x20), reg (0x30));
++  }
++  // Ends the controller's hold on memory. The driver never starts it again.
++  bool stop (void)
++  {
++    regWrite (0x24, 0);
++    regWrite (0x60, 0);
++    regWrite (0x34, 0);
++    for (unsigned k = 0; k < 10000; ++k) {
++      if (!(reg (0x34) & 1)) return true;
++      IODelay (10);
++    }
++    return false;
++  }
++  [[noreturn]] void die (const char *what) { panic ("tb321fu ufs: %s", what); }
++  void mismatch (uint64_t lba, uint32_t blocks)
++  {
++    __atomic_fetch_add (&gUfsMismatches, 1, __ATOMIC_RELAXED);
++    __atomic_store_n (&gUfsMode, 1, __ATOMIC_RELEASE);
++    IOLog ("tb321fu ufs: a parallel write read back different, %u blocks at %llu; writes one at a time from now on\n", blocks,
++           static_cast<unsigned long long> (lba));
++  }
++};
++UfsSlots<UfsPort> gUfs;
++UfsWorld gUfsWorld;
++IOBufferMemoryDescriptor *gUfsMemory;
++
++static void ufsInterrupt (void *) { gUfs.interrupt (); }
++
++struct UfsPlain {                             // a kernel address: always through the slot's own memory
++  uint8_t *at;
++  uint64_t segment (uint64_t, uint64_t *) { return 0; }
++  uint64_t read (uint64_t offset, void *to, uint64_t n) { memcpy (to, at + offset, n); return n; }
++  uint64_t write (uint64_t offset, const void *from, uint64_t n) { memcpy (at + offset, from, n); return n; }
++  bool same (uint64_t offset, const void *data, uint64_t n) { return !memcmp (at + offset, data, n); }
++};
++struct UfsRequest {                           // a prepared descriptor, from `base` on
++  IOMemoryDescriptor *memory;
++  uint64_t base;
++  uint64_t segment (uint64_t offset, uint64_t *length)
++  {
++    IOByteCount n = 0;
++    const uint64_t phys = memory->getPhysicalSegment (base + offset, &n, kIOMemoryMapperNone);
++    *length = n;
++    return phys;
++  }
++  uint64_t read (uint64_t offset, void *to, uint64_t n) { return memory->readBytes (base + offset, to, n); }
++  uint64_t write (uint64_t offset, const void *from, uint64_t n) { return memory->writeBytes (base + offset, from, n); }
++  bool same (uint64_t offset, const void *data, uint64_t n)
++  {
++    uint8_t part[512];
++    for (uint64_t done = 0; done < n; done += sizeof (part)) {
++      if (memory->readBytes (base + offset + done, part, sizeof (part)) != sizeof (part) ||
++          memcmp (part, static_cast<const uint8_t *> (data) + done, sizeof (part))) return false;
++    }
++    return true;
++  }
++};
++
++static UfsSlots<UfsPort>::Options ufsOptions (bool write, bool fua, bool direct)
++{
++  const uint32_t mode = __atomic_load_n (&gUfsMode, __ATOMIC_ACQUIRE);
++  return { write, fua, write && mode == 2, write && mode < 2, direct, kUfsPerCall };
++}
++}
++
++// ---- What the rest of the driver calls instead of hostRead4k, hostWrite4k and hostSyncCache ----
++static IOReturn ufsRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++  if (gHostPanic) return hostRead4k (lun, lba, blocks, dst);
++  IOReturn result;
++  if (!gUfsWorld.enter (ufsNap)) result = hostRead4k (lun, lba, blocks, dst);
++  else if (!dst || !blocks || blocks > kDataMax / 4096) result = kIOReturnBadArgument;
++  else {
++    UfsPlain memory = { static_cast<uint8_t *> (dst) };
++    const UfsPiece piece = { lba, 0, blocks };
++    result = gUfs.transfer (memory, lun, &piece, 1, ufsOptions (false, false, false));
++  }
++  gUfsWorld.leave ();
++  return result;
++}
++
++static IOReturn ufsWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
++{
++  if (gHostPanic) return hostWrite4k (lun, lba, blocks, src, fua);
++  IOReturn result;
++  if (!gUfsWorld.enter (ufsNap)) result = hostWrite4k (lun, lba, blocks, src, fua);
++  else if (!src || !blocks || blocks > kDataMax / 4096) result = kIOReturnBadArgument;
++  else {
++    UfsPlain memory = { static_cast<uint8_t *> (const_cast<void *> (src)) };
++    const UfsPiece piece = { lba, 0, blocks };
++    result = gUfs.transfer (memory, lun, &piece, 1, ufsOptions (true, fua, false));
++  }
++  gUfsWorld.leave ();
++  return result;
++}
++
++static IOReturn ufsSyncCache (void)
++{
++  if (gHostPanic) return hostSyncCache ();
++  const IOReturn result = !gUfsWorld.enter (ufsNap) ? hostSyncCache () :
++                          !gStoreOpen && !gLogOpen ? kIOReturnNotReady : gUfs.flush ();
++  gUfsWorld.leave ();
++  return result;
++}
++
++// From here on the old names mean these: every caller after this point, whichever patch adds it, asks which path is in use.
++#define hostRead4k ufsRead4k
++#define hostWrite4k ufsWrite4k
++#define hostSyncCache ufsSyncCache
+diff --git a/UfsSlotsSwitch.h b/UfsSlotsSwitch.h
+new file mode 100644
+index 0000000..0bf2645
+--- /dev/null
++++ b/UfsSlotsSwitch.h
+@@ -0,0 +1,254 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The switch of UfsSlotsHost.h: starting the slots, the read check, the modes, and what sleep, restart and panics ask for. Included
++// once in NativeUfs.cpp, after the windows' own functions.
++namespace {
++// Everything the slots need, once, and only from a controller that looks as expected. nullptr or the reason why not.
++static const char *ufsPrepare (void)
++{
++  static bool done;
++  if (done) return nullptr;
++  if (!gHost.ready || gHost.poisoned || !gStoreGeometry.valid) return "the driver is not up";
++  const uint32_t cap = read32 (gHost.hc, 0);
++  if ((cap & 31) != 31 || !(cap & 0x01000000)) return "not 32 requests or not 64-bit";
++  if (read32 (gHost.hc, 0x300) & 1) return "host in MCQ mode";
++  if (!(read32 (gHost.hc, 0x34) & 1) || (read32 (gHost.hc, 0x30) & 15) != 15 || !(read32 (gHost.hc, 0x60) & 1)) return "controller not ready";
++  if (read32 (gHost.hc, 0x50) != uint32_t (gHost.phys) || read32 (gHost.hc, 0x54) != uint32_t (gHost.phys >> 32)) return "request list address";
++  gUfsAddressEnd = ~0ULL;
++  for (unsigned shift = 0; shift <= 8; shift += 4) {   // as planUfsSmmuBank: the narrowest of the three widths
++    const unsigned bits = ufsSmmuAddressBits ((read32 (gHost.smmu, 0x28) >> shift) & 15);
++    if (!bits) return "SMMU address width";
++    if ((1ULL << bits) < gUfsAddressEnd) gUfsAddressEnd = 1ULL << bits;
++  }
++  UfsPort &port = gUfs.port;
++  if (!port.pool) port.pool = IOLockAlloc ();
++  if (!port.one) port.one = IOLockAlloc ();
++  if (!port.proof) port.proof = IOLockAlloc ();
++  if (!port.writers) port.writers = IORWLockAlloc ();
++  if (!port.proofPage) port.proofPage = static_cast<uint8_t *> (IOMallocZero (kUfsBounceBlocks * 4096));
++  constexpr uint32_t each = kUfsUcdBytes + kUfsBounceBlocks * 4096;
++  if (!gUfsMemory) {
++    gUfsMemory = IOBufferMemoryDescriptor::inTaskWithOptions (
++      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryMapperNone), kUfsSlots * each, 4096);
++  }
++  if (!port.pool || !port.one || !port.proof || !port.writers || !port.proofPage || !gUfsMemory || gUfsMemory->prepare () != kIOReturnSuccess)
++    return "memory";
++  uint8_t *base = static_cast<uint8_t *> (gUfsMemory->getBytesNoCopy ());
++  bzero (base, kUfsSlots * each);
++  auto physical = [] (uint64_t offset) -> uint64_t {
++    IOByteCount n = 0;
++    const uint64_t phys = gUfsMemory->getPhysicalSegment (offset, &n, kIOMemoryMapperNone);
++    return n >= 4096 && !(phys & 4095) && gUfs.port.reachable (phys, 4096) ? phys : 0;
++  };
++  for (unsigned s = 0; s < kUfsSlots; ++s) {
++    UfsSlot &slot = gUfs.slot[s];
++    slot.ucd = base + s * each;
++    slot.bounce = slot.ucd + kUfsUcdBytes;
++    if (!(slot.ucdPhys = physical (s * each))) return "memory out of the controller's reach";
++    for (unsigned k = 0; k < kUfsBounceBlocks; ++k) {
++      if (!(slot.bouncePhys[k] = physical (s * each + kUfsUcdBytes + k * 4096ULL))) return "memory out of the controller's reach";
++    }
++  }
++  // The controller's own interrupt enable is 0, so nothing arrives before ufsChange asks for it. Without the line: polling.
++  if (armcpu_spi_attach && !armcpu_spi_attach (kUfsIntid, false, ufsInterrupt, nullptr, nullptr, nullptr)) gUfsIrqState = 1;
++  gUfs.list = gHost.virt;                     // last: it also says that there are slots
++  done = true;
++  return nullptr;
++}
++
++static bool ufsIdle (void)
++{
++  return gHost.ready && !gHost.poisoned && !read32 (gHost.hc, 0x58) && !read32 (gHost.hc, 0x78) && !(read32 (gHost.hc, 0x20) & kUfsFatalStatus);
++}
++static void ufsListen (bool on)
++{
++  __atomic_store_n (&gUfs.interrupts, 0, __ATOMIC_RELEASE);
++  hostWrite (0x24, 0);
++  if (!on || gUfsIrqState != 1) return;
++  __atomic_store_n (&gUfs.quiet, 0, __ATOMIC_RELAXED);
++  hostWrite (0x20, 1);
++  __atomic_store_n (&gUfs.interrupts, 1, __ATOMIC_RELEASE);
++  hostWrite (0x24, 1);
++}
++// From one path to the other, with no command left on either.
++static bool ufsChange (bool toNew, uint32_t naps)
++{
++  return gUfsWorld.change (toNew, naps, ufsNap, [&] {
++    if (!ufsIdle ()) return false;
++    ufsListen (toNew);
++    return true;
++  });
++}
++
++static bool ufsRunCheck (uint32_t rounds)
++{
++  constexpr uint32_t bytes = kUfsCheckBlocks * 4096;
++  IOBufferMemoryDescriptor *seen = IOBufferMemoryDescriptor::inTaskWithOptions (
++    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes + 4096, 4096);
++  IOBufferMemoryDescriptor *old = IOBufferMemoryDescriptor::inTaskWithOptions (
++    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryMapperNone), 2 * bytes, 4096);
++  UfsCheckResult r = {};
++  r.failed = true;
++  if (seen && old && seen->prepare () == kIOReturnSuccess) {
++    struct Operations {
++      IOBufferMemoryDescriptor *seenMemory;
++      uint64_t state;
++      uint64_t random (void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
++      uint8_t *bytesOf (bool copied) { return static_cast<uint8_t *> (seenMemory->getBytesNoCopy ()) + (copied ? 512 : 0); }
++      void pick (uint64_t *lba, uint32_t *blocks) {
++        // Mostly the root image, which never changes; also the Data store in both its places.
++        uint64_t first = gStoreGeometry.first, count = (gStoreGeometry.imageBytes + 4095) / 4096;
++        const uint64_t which = random () % 8;
++        if (which == 0 && gStoreRegionBlocks > kUfsDirectBlocks) { first = gStoreRegionFirst; count = gStoreRegionBlocks; }
++        if (which == 1 && gExtraRegionBlocks > kUfsDirectBlocks) { first = gExtraRegionFirst; count = gExtraRegionBlocks; }
++        *blocks = static_cast<uint32_t> (count <= kUfsDirectBlocks ? 1 : 1 + random () % kUfsDirectBlocks);
++        *lba = first + random () % (count - *blocks + 1);
++      }
++      void fresh (bool copied) { memset (bytesOf (copied), 0xff, kUfsCheckBlocks * 4096); }
++      bool old (uint64_t lba, uint32_t blocks, uint8_t *to) {
++        while (blocks) {
++          const uint32_t n = blocks > kDataMax / 4096 ? kDataMax / 4096 : blocks;
++          if (ufsRead4k (0, lba, n, to) != kIOReturnSuccess) return false;
++          lba += n; to += n * 4096ULL; blocks -= n;
++        }
++        return true;
++      }
++      // Within the change of paths itself, which then does not take place: everyone else waits, and goes on the old way.
++      bool now (const UfsPiece *pieces, uint32_t count, bool copied, bool interrupts) {
++        bool ok = false;
++        gUfsWorld.change (true, 20000, ufsNap, [&] {
++          if (!ufsIdle () || __atomic_load_n (&gUfsEnding, __ATOMIC_ACQUIRE)) return false;
++          ufsListen (interrupts);
++          UfsRequest memory = { seenMemory, copied ? 512ULL : 0ULL };
++          const UfsSlots<UfsPort>::Options o = { false, false, false, false, true, kUfsSlots };
++          ok = gUfs.transfer (memory, 0, pieces, count, o) == kIOReturnSuccess;
++          ufsListen (false);
++          return false;
++        });
++        return ok;
++      }
++      const uint8_t *seen (bool copied) { return bytesOf (copied); }
++    } operations = { seen, mach_absolute_time () | 1 };
++    uint8_t *before = static_cast<uint8_t *> (old->getBytesNoCopy ());
++    r = ufsCheck (operations, rounds, before, before + bytes);
++    seen->complete ();
++  }
++  OSSafeReleaseNULL (seen);
++  OSSafeReleaseNULL (old);
++  gUfsCheck = r;
++  IOLog ("tb321fu ufs: read check %s: %u blocks the same (%u of them plain), %u changed meanwhile, %u wrong (first %llu), error %u\n",
++         ufsCheckPassed (r) ? "passed" : "NOT passed", r.same, r.plain, r.changed, r.wrong, static_cast<unsigned long long> (r.wrongLba), r.failed);
++  return ufsCheckPassed (r);
++}
++
++// 0, or an errno. One caller at a time. `rounds`: run the check again although it has passed.
++static int ufsSetMode (uint32_t mode, uint32_t rounds, uint32_t naps)
++{
++  if (mode > 3) return EINVAL;
++  if (__atomic_exchange_n (&gUfsBusy, 1, __ATOMIC_ACQUIRE)) return EBUSY;
++  int error = 0;
++  const char *why = nullptr;
++  if ((mode || rounds) && __atomic_load_n (&gUfsEnding, __ATOMIC_ACQUIRE)) {
++    error = ESHUTDOWN;
++  } else if (!mode && !rounds) {
++    if (gUfsWorld.isNew () && !ufsChange (false, naps)) error = EBUSY;
++  } else if ((why = ufsPrepare ())) {
++    error = ENXIO;
++  } else {
++    if (rounds || !gUfsChecked) {
++      if (gUfsWorld.isNew () && !ufsChange (false, naps)) error = EBUSY;
++      else if (!(gUfsChecked = ufsRunCheck (rounds ? rounds : kUfsCheckRounds))) { mode = 0; error = EIO; }
++    }
++    if (!error && gUfsWorld.isNew () != (mode != 0) && !ufsChange (mode != 0, naps)) error = EBUSY;
++  }
++  if (!error || !gUfsWorld.isNew ()) __atomic_store_n (&gUfsMode, gUfsWorld.isNew () ? mode : 0, __ATOMIC_RELEASE);
++  IOLog ("tb321fu ufs: mode %u, %s, interrupts %u, error %d%s%s\n", gUfsMode, gUfsWorld.isNew () ? "many slots" : "one slot", gUfs.interrupts,
++         error, why ? ": " : "", why ? why : "");
++  __atomic_store_n (&gUfsBusy, 0, __ATOMIC_RELEASE);
++  return error;
++}
++}
++
++extern "C" {
++int native_ufs_slots_get (void) { return static_cast<int> (__atomic_load_n (&gUfsMode, __ATOMIC_ACQUIRE)); }
++int native_ufs_slots_set (int mode) { return mode < 0 ? EINVAL : ufsSetMode (static_cast<uint32_t> (mode), 0, 20000); }
++// The read check again, with so many rounds of 2 MiB; the mode stays unless the check does not pass.
++int native_ufs_slots_check (int rounds)
++{
++  return rounds < 1 || rounds > 2000 ? EINVAL : ufsSetMode (__atomic_load_n (&gUfsMode, __ATOMIC_ACQUIRE), static_cast<uint32_t> (rounds), 20000);
++}
++int native_ufs_slots_spin (int us)
++{
++  if (us >= 0 && us <= 1000) __atomic_store_n (&gUfsSpinUs, static_cast<uint32_t> (us), __ATOMIC_RELAXED);
++  return static_cast<int> (__atomic_load_n (&gUfsSpinUs, __ATOMIC_RELAXED));
++}
++void native_ufs_slots_report (char *out, size_t size)
++{
++  const UfsSlotStats &s = gUfs.stats;
++  snprintf (out, size, "mode=%u slots=%u checked=%u same=%u wrong=%u commands=%llu direct=%llu copied=%llu retries=%llu flushes=%llu verified=%llu "
++            "mismatches=%u irqs=%llu idle=%llu deepest=%u lost=%u restless=%u", gUfsMode, gUfsWorld.isNew () ? kUfsSlots : 1U, gUfsChecked, gUfsCheck.same,
++            gUfsCheck.wrong, static_cast<unsigned long long> (s.commands), static_cast<unsigned long long> (s.direct),
++            static_cast<unsigned long long> (s.copied), static_cast<unsigned long long> (s.retries), static_cast<unsigned long long> (s.flushes),
++            static_cast<unsigned long long> (s.verified), gUfsMismatches, static_cast<unsigned long long> (s.irqs),
++            static_cast<unsigned long long> (s.idleIrqs), s.deepest, gUfs.why, gUfsRestless);
++}
++// Once the Data store is open. Without the boot argument and with kUfsStartMode 0 this does nothing at all.
++void native_ufs_slots_start (void)
++{
++  uint32_t mode = kUfsStartMode;
++  if (!PE_parse_boot_argn ("ufsq", &mode, sizeof (mode)) || mode > 3) mode = kUfsStartMode;
++  if (mode) (void) ufsSetMode (mode, 0, 20000);
++}
++// Before a restart: back to one command at a time, as ever, and for good; a read check under way ends early. Gives up after about 2 s.
++int native_ufs_slots_end (void)
++{
++  if (!gUfs.list) return 1;
++  __atomic_store_n (&gUfsEnding, 1, __ATOMIC_RELEASE);
++  for (unsigned k = 0; k < 10; ++k) {
++    if (ufsSetMode (0, 0, 100) != EBUSY) return !gUfsWorld.isNew ();
++    IOSleep (100);
++  }
++  return 0;
++}
++// Before a sleep: on the last core that runs, interrupts masked, so nothing new is sent. Waits for what the controller still has,
++// whichever path sent it: during the read check the slots work although the old path is the one in use.
++int native_ufs_slots_quiet (void)
++{
++  if (!gUfs.list) return 1;
++  for (unsigned k = 0; k < 50000; ++k) {
++    if (!read32 (gHost.hc, 0x58)) return 1;
++    IODelay (10);
++  }
++  ++gUfsRestless;
++  return 0;
++}
++
++// ---- The Data store's requests as a whole (RamBlock's ParallelDisk.h) ----
++// Whether requests of this direction go through native_ufs_store_transfer now.
++int native_ufs_store_parallel (int write) { return gUfsWorld.isNew () && __atomic_load_n (&gUfsMode, __ATOMIC_ACQUIRE) >= (write ? 2U : 1U); }
++
++struct native_ufs_extent { uint64_t block, at; uint32_t blocks, extra; };   // block in the store window, or in the extension with `extra`
++// Moves the extents between the medium and `buffer` (from byte `at` on), all writes with forced unit access. Returns when no command is
++// left: 1 all of them done, 0 an error, -1 nothing done because this direction is no longer parallel.
++int native_ufs_store_transfer (IOMemoryDescriptor *buffer, const struct native_ufs_extent *extents, uint32_t count, int write)
++{
++  constexpr uint32_t most = 16;
++  if (!buffer || !extents || !count || count > most || (write && storeMode () != 2)) return 0;
++  UfsPiece piece[most];
++  for (uint32_t k = 0; k < count; ++k) {
++    const native_ufs_extent &e = extents[k];
++    const uint64_t blocks = e.extra ? gExtraRegionBlocks : gStoreRegionBlocks;
++    if (!e.blocks || e.block >= blocks || e.blocks > blocks - e.block) return 0;
++    piece[k] = { (e.extra ? gExtraRegionFirst : gStoreRegionFirst) + e.block, e.at, e.blocks };
++  }
++  if (gHostPanic) return 0;
++  if (!gUfsWorld.enter (ufsNap) || !native_ufs_store_parallel (write)) { gUfsWorld.leave (); return -1; }
++  int result = 0;
++  if (buffer->prepare () == kIOReturnSuccess) {
++    UfsRequest memory = { buffer, 0 };
++    result = gUfs.transfer (memory, 0, piece, count, ufsOptions (write != 0, write != 0, true)) == kIOReturnSuccess;
++    buffer->complete ();
++  }
++  gUfsWorld.leave ();
++  return result;
++}
++}
+diff --git a/tests/UfsSlots.cpp b/tests/UfsSlots.cpp
+new file mode 100644
+index 0000000..09b29c7
+--- /dev/null
++++ b/tests/UfsSlots.cpp
+@@ -0,0 +1,361 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The production slot engine against the model of UfsSlotsModel.h.
++#include "UfsSlotsModel.h"
++
++static void sizes (bool interrupts)
++{
++  Bench b (interrupts);
++  b.m.slow = true;
++  b.m.gather = 8;
++  std::vector<uint8_t> a (600 * 4096), c (600 * 4096);
++  for (uint32_t blocks : {1U, 2U, 31U, 32U, 33U, 64U, 65U, 511U, 600U})
++    for (uint64_t skew : {0ULL, 512ULL, 100ULL}) {
++      Memory mem = b.memory (blocks, skew);
++      const UfsPiece p = {kWindow + blocks, 0, blocks};
++      CHECK (b.u.transfer (mem, 0, &p, 1, kRead) == kIOReturnSuccess);
++      b.idle (mem);
++      b.disk (p.lba, blocks, a.data ());
++      CHECK (mem.same (0, a.data (), blocks * 4096ULL));
++      fillRandom (mem, blocks, b.rng);
++      CHECK (b.u.transfer (mem, 0, &p, 1, kWrite) == kIOReturnSuccess);
++      b.idle (mem);
++      mem.read (0, a.data (), blocks * 4096ULL);
++      b.disk (p.lba, blocks, c.data ());
++      CHECK (!memcmp (a.data (), c.data (), blocks * 4096ULL));
++      CHECK (b.m.cached.empty ());
++    }
++  Memory far = b.memory (40);
++  far.foreign = true;
++  const UfsPiece p = {5, 0, 40};
++  const uint64_t direct = b.u.stats.direct;
++  CHECK (b.u.transfer (far, 0, &p, 1, kRead) == kIOReturnSuccess && b.u.stats.direct == direct);
++  b.disk (5, 40, a.data ());
++  CHECK (far.same (0, a.data (), 40 * 4096));
++  CHECK (b.m.deepest == 8 && b.m.reorders > 0 && b.u.taken == 0 && b.u.rung == 0);
++}
++
++static void windows ()
++{
++  Bench b;
++  Memory mem = b.memory (64);
++  std::vector<uint8_t> before = b.m.medium;
++  auto refused = [&] (uint64_t lba, uint32_t blocks, uint8_t lun = 0) {
++    const UfsPiece p[2] = {{kWindow, 0, 1}, {lba, 0, blocks}};
++    CHECK (b.u.transfer (mem, lun, p, 2, kWrite) == kIOReturnBadArgument);
++  };
++  refused (kWindow - 1, 1); refused (kWindow - 1, 2); refused (0, 1);
++  refused (kWindow + kWindowBlocks, 1); refused (kWindow + kWindowBlocks - 1, 2); refused (kWindow, 0);
++  refused (0xffffffffULL, 2); refused (0x100000000ULL + kWindow, 1); refused (~0ULL, 1); refused (kWindow, 1, 1);
++  CHECK (b.m.commands == 0 && b.m.medium == before);
++  const UfsPiece last = {kWindow + kWindowBlocks - 1, 0, 1};
++  CHECK (b.u.transfer (mem, 0, &last, 1, kWrite) == kIOReturnSuccess);
++  // Even a caller that skips every check cannot ring for a block outside.
++  UfsSlot &s = b.u.slot[0];
++  s.lun = 0; s.lba = kWindow - 1; s.bytes = 4096; s.at = 0;
++  b.u.useBounce (s, 4096);
++  bool died = false;
++  try { b.u.send (0, 1); } catch (Died &) { died = true; }
++  CHECK (died && b.m.commands == 1);
++}
++
++// Threads that read and write their own and shared places, flush, and compare with a reference copy; readers check whole blocks.
++static void storm (bool interrupts, bool prove, bool one, unsigned threads, unsigned rounds)
++{
++  Bench b (interrupts);
++  const uint64_t lane = kWindowBlocks / threads;
++  if (!one) b.m.gather = 4;
++  std::vector<std::thread> all;
++  std::vector<std::vector<Memory>> memory (threads);
++  for (unsigned t = 0; t < threads; ++t) for (uint64_t skew : {0ULL, 0ULL, 256ULL}) memory[t].push_back (b.memory (160, skew));
++  for (unsigned t = 0; t < threads; ++t) all.emplace_back ([&, t] {
++    std::mt19937_64 rng (100 + t);
++    const uint64_t base = kWindow + t * lane;
++    std::vector<uint8_t> reference (lane * 4096), got (160 * 4096);
++    b.disk (base, uint32_t (lane), reference.data ());
++    for (unsigned r = 0; r < rounds; ++r) {
++      Memory &mem = memory[t][rng () % 3];
++      UfsPiece p[4];
++      uint32_t count = 1 + rng () % 4, used = 0;
++      const bool write = rng () % 2;
++      for (uint32_t k = 0; k < count; ++k) {
++        p[k].blocks = rng () % 4 ? 1 + rng () % 8 : 1 + rng () % 40;
++        p[k].lba = base + k * (lane / 4) + rng () % (lane / 4 - p[k].blocks);
++        p[k].at = used * 4096ULL;
++        used += p[k].blocks;
++      }
++      if (write) {
++        for (uint32_t k = 0; k < used; ++k) { const uint64_t v = rng (); for (uint32_t o = 0; o < 4096; o += 8) { const uint64_t w = v + o; mem.write (k * 4096ULL + o, &w, 8); } }
++        Options o = kWrite;
++        o.prove = prove; o.one = one; o.fua = rng () % 2;
++        CHECK (b.u.transfer (mem, 0, p, count, o) == kIOReturnSuccess);
++        for (uint32_t k = 0; k < count; ++k) mem.read (p[k].at, &reference[(p[k].lba - base) * 4096], p[k].blocks * 4096ULL);
++      } else {
++        fillRandom (mem, used, rng);
++        CHECK (b.u.transfer (mem, 0, p, count, kRead) == kIOReturnSuccess);
++        for (uint32_t k = 0; k < count; ++k) CHECK (mem.same (p[k].at, &reference[(p[k].lba - base) * 4096], p[k].blocks * 4096ULL));
++      }
++      b.idle (mem);
++      if (rng () % 16 == 0) CHECK (b.u.flush () == kIOReturnSuccess);
++    }
++    b.disk (base, uint32_t (lane), got.size () < lane * 4096 ? (got.resize (lane * 4096), got.data ()) : got.data ());
++    CHECK (!memcmp (got.data (), reference.data (), lane * 4096));
++  });
++  for (std::thread &t : all) t.join ();
++  CHECK (b.u.taken == 0 && b.u.port.failures == 0 && b.u.port.mismatches == 0);
++  CHECK (one || b.m.deepest > 3);
++  CHECK (!one || b.m.mostWrites == 1);
++  if (interrupts) CHECK (b.u.stats.irqs > 0);
++}
++
++// Everyone wants the same few blocks: the model refuses overlapping commands, the engine must keep them apart without a deadlock.
++static void overlap ()
++{
++  Bench b;
++  std::vector<std::thread> all;
++  std::vector<Memory> memory;
++  for (unsigned t = 0; t < 8; ++t) memory.push_back (b.memory (120));
++  for (unsigned t = 0; t < 8; ++t) all.emplace_back ([&, t] {
++    std::mt19937_64 rng (t);
++    for (unsigned r = 0; r < 40; ++r) {
++      UfsPiece p[3];
++      for (uint32_t k = 0; k < 3; ++k) p[k] = {kWindow + rng () % 100, k * 40 * 4096ULL, uint32_t (1 + rng () % 40)};
++      const bool write = t % 2;
++      if (write) for (uint32_t k = 0; k < 120; ++k) { const uint64_t v = rng (); for (uint32_t o = 0; o < 4096; o += 8) memory[t].write (k * 4096ULL + o, &v, 8); }
++      CHECK (b.u.transfer (memory[t], 0, p, 3, write ? kWrite : kRead) == kIOReturnSuccess);
++      if (!write && r > 20) for (uint32_t k = 0; k < p[0].blocks; ++k) (void) memory[t].at (p[0].at + k * 4096ULL);
++    }
++  });
++  for (std::thread &t : all) t.join ();
++  // No block is torn: each written one holds one value throughout, or what the medium began with.
++  std::vector<uint8_t> block (4096);
++  unsigned whole = 0;
++  for (uint32_t k = 0; k < 140; ++k) { b.disk (kWindow + k, 1, block.data ()); whole += !memcmp (block.data (), block.data () + 8, 4088); }
++  CHECK (whole > 90);
++}
++
++static void flushOrder ()
++{
++  Bench b;
++  b.m.slow = true;
++  std::vector<std::thread> all;
++  std::vector<Memory> memory;
++  for (unsigned t = 0; t < 6; ++t) memory.push_back (b.memory (64));
++  for (unsigned t = 0; t < 6; ++t) all.emplace_back ([&, t] {
++    for (unsigned r = 0; r < 25; ++r) {
++      const UfsPiece p = {kWindow + t * 100ULL, 0, 64};
++      Options o = kWrite;
++      o.fua = false;
++      CHECK (b.u.transfer (memory[t], 0, &p, 1, o) == kIOReturnSuccess);
++      // What this thread wrote before is on the medium when the flush returns; the model also refuses a flush beside a write.
++      if (t == 0) {
++        CHECK (b.u.flush () == kIOReturnSuccess);
++        std::lock_guard<std::mutex> g (b.m.lock);
++        for (uint64_t lba : b.m.cached) CHECK (lba < p.lba || lba >= p.lba + 64);
++      }
++    }
++  });
++  for (std::thread &t : all) t.join ();
++  CHECK (b.u.stats.flushes == 25);
++}
++
++// One fault among several commands of several threads. No caller hears success for data that did not arrive, no memory is given back
++// while the controller owns it, and after a lost controller nothing is sent any more.
++static void faults ()
++{
++  struct Case { Fault fault; int times; bool lost, succeeds; uint32_t why; };
++  for (const Case &c : {Case {Fault::Drop, 1, true, false, kUfsWhyTimeout}, Case {Fault::DoorbellOnly, 1, true, false, kUfsWhyTimeout},
++                        Case {Fault::Fatal, 1, true, false, kUfsWhyFatal}, Case {Fault::Status, 1, true, false, kUfsWhyStatus},
++                        Case {Fault::Tag, 1, true, false, kUfsWhyAnswer}, Case {Fault::Type, 1, true, false, kUfsWhyAnswer},
++                        Case {Fault::Lun, 1, true, false, kUfsWhyAnswer}, Case {Fault::Residual, 1, true, false, kUfsWhyAnswer},
++                        Case {Fault::Overrun, 1, true, false, kUfsWhyAnswer}, Case {Fault::Sense, 1, true, false, kUfsWhyAnswer},
++                        Case {Fault::Medium, 1, false, false, 0}, Case {Fault::Busy, 5, false, true, 0},
++                        Case {Fault::Full, 9, false, true, 0}, Case {Fault::Attention, 2, false, true, 0}})
++    for (bool write : {false, true})
++      for (uint64_t skew : {0ULL, 512ULL}) {
++        readUs = c.why == kUfsWhyTimeout ? 60000 : 10000000;
++        Bench b;
++        b.m.slow = true;
++        std::vector<Memory> memory;
++        for (unsigned t = 0; t < 4; ++t) { memory.push_back (b.memory (200, skew)); if (write) fillRandom (memory[t], 200, b.rng); else for (uint64_t o = 0; o < 200 * 4096; o += 8) { const uint64_t v = 0xa5a5a5a5a5a5a5a5ULL; memory[t].write (o, &v, 8); } }
++        { std::lock_guard<std::mutex> g (b.m.lock); b.m.fault = c.fault; b.m.faultIn = 6; b.m.faultTimes = c.times; }
++        std::atomic<int> good {0};
++        std::vector<std::thread> all;
++        for (unsigned t = 0; t < 4; ++t) all.emplace_back ([&, t] {
++          const UfsPiece p = {kWindow + t * 300ULL, 0, 200};
++          const IOReturn result = b.u.transfer (memory[t], 0, &p, 1, write ? kWrite : kRead);
++          b.idle (memory[t]);
++          if (result != kIOReturnSuccess) return;
++          ++good;
++          std::vector<uint8_t> disk (200 * 4096);
++          b.disk (p.lba, 200, disk.data ());
++          CHECK (memory[t].same (0, disk.data (), disk.size ()));
++        });
++        for (std::thread &t : all) t.join ();
++        if (c.succeeds) CHECK (good == 4 && b.u.stats.retries == uint64_t (c.times));
++        else CHECK (c.lost ? good < 4 : good == 3);
++        CHECK (b.u.port.failures == (c.lost ? 1 : 0) && b.u.port.reason == c.why);
++        const unsigned sent = b.m.commands;
++        const UfsPiece again = {kWindow, 0, 1};
++        const IOReturn next = b.u.transfer (memory[0], 0, &again, 1, kRead);
++        if (c.lost) CHECK (next == kIOReturnNotReady && b.u.flush () == kIOReturnNotReady && b.m.commands == sent);
++        else CHECK (next == kIOReturnSuccess && b.u.taken == 0);
++      }
++  // A device that stays busy fails the request, not the controller.
++  {
++    readUs = 10000000;
++    Bench b;
++    Memory mem = b.memory (1);
++    { std::lock_guard<std::mutex> g (b.m.lock); b.m.fault = Fault::Busy; b.m.faultIn = 0; b.m.faultTimes = 1000; }
++    const UfsPiece p = {kWindow, 0, 1};
++    CHECK (b.u.transfer (mem, 0, &p, 1, kWrite) == kIOReturnIOError && b.u.port.failures == 0 && b.u.taken == 0);
++  }
++  // A controller that does not stop: the caller never gets its pages back, the system ends.
++  {
++    readUs = 30000;
++    Bench b;
++    Memory mem = b.memory (8);
++    { std::lock_guard<std::mutex> g (b.m.lock); b.m.fault = Fault::NoStop; b.m.faultIn = 0; }
++    const UfsPiece p = {kWindow, 0, 8};
++    bool died = false;
++    try { b.u.transfer (mem, 0, &p, 1, kRead); } catch (Died &) { died = true; }
++    CHECK (died);
++    std::lock_guard<std::mutex> g (b.m.lock);
++    b.m.fault = Fault::None;
++  }
++  readUs = 10000000;
++}
++
++static void proof ()
++{
++  Bench b;
++  Memory mem = b.memory (96);
++  fillRandom (mem, 96, b.rng);
++  const UfsPiece p = {kWindow + 9, 0, 96};
++  Options o = kWrite;
++  o.prove = true;
++  { std::lock_guard<std::mutex> g (b.m.lock); b.m.fault = Fault::WrongData; b.m.faultIn = 1; }
++  CHECK (b.u.transfer (mem, 0, &p, 1, o) == kIOReturnSuccess && b.u.port.mismatches == 1);
++  std::vector<uint8_t> disk (96 * 4096);
++  b.disk (p.lba, 96, disk.data ());
++  CHECK (mem.same (0, disk.data (), disk.size ()));
++  { std::lock_guard<std::mutex> g (b.m.lock); b.m.faultIn = 0; b.m.faultTimes = 100; }
++  CHECK (b.u.transfer (mem, 0, &p, 1, o) == kIOReturnIOError && b.u.taken == 0);
++}
++
++static void badLine ()
++{
++  Bench b;
++  b.m.badLine = true;
++  for (unsigned k = 0; k < 2000 && __atomic_load_n (&b.u.interrupts, __ATOMIC_ACQUIRE); ++k) std::this_thread::sleep_for (std::chrono::milliseconds (1));
++  CHECK (!__atomic_load_n (&b.u.interrupts, __ATOMIC_ACQUIRE) && b.m.ie == 0);
++  Memory mem = b.memory (64);
++  const UfsPiece p = {3, 0, 64};
++  CHECK (b.u.transfer (mem, 0, &p, 1, kRead) == kIOReturnSuccess);
++}
++
++// Changing between the worlds under load: never a command of both, and every caller sees one of them.
++static void world ()
++{
++  UfsWorld w;
++  std::atomic<int> oldIn {0}, newIn {0};
++  std::atomic<bool> end {false};
++  std::atomic<uint64_t> olds {0}, news {0};
++  auto nap = [] { std::this_thread::sleep_for (std::chrono::microseconds (50)); };
++  std::vector<std::thread> all;
++  for (unsigned t = 0; t < 6; ++t) all.emplace_back ([&] {
++    while (!end) {
++      const bool n = w.enter (nap);
++      (n ? newIn : oldIn)++;
++      CHECK (n ? oldIn == 0 : newIn == 0);
++      ++(n ? news : olds);
++      std::this_thread::yield ();
++      (n ? newIn : oldIn)--;
++      w.leave ();
++    }
++  });
++  for (unsigned k = 0; k < 200; ++k) {
++    CHECK (w.change (k % 2 == 0, 100000, nap, [&] { return oldIn == 0 && newIn == 0; }));
++    CHECK (w.isNew () == (k % 2 == 0));
++    std::this_thread::sleep_for (std::chrono::microseconds (300));
++  }
++  CHECK (!w.change (true, 100000, nap, [] { return false; }) && !w.isNew ());
++  end = true;
++  for (std::thread &t : all) t.join ();
++  CHECK (w.word == 0 && olds && news);
++  CHECK (!w.enter (nap));
++  CHECK (!w.change (true, 3, nap, [] { return true; }) && !w.isNew () && w.word == 1);
++  w.leave ();
++}
++
++static void selfCheck ()
++{
++  for (Fault f : {Fault::None, Fault::WrongPlace, Fault::Drop}) {
++    readUs = f == Fault::Drop ? 30000 : 10000000;
++    Bench b;
++    Memory direct = b.memory (0), copied = b.memory (0);
++    for (uint32_t k = 0; k < kUfsCheckBlocks; ++k) direct.page.push_back (b.nextPage++);
++    for (uint32_t k = 0; k < kUfsCheckBlocks + 1; ++k) copied.page.push_back (b.nextPage++);
++    copied.skew = 512;
++    b.m.slow = true;
++    if (f == Fault::None) b.m.gather = kUfsSlots;
++    std::vector<uint8_t> before (kUfsCheckBlocks * 4096), after (kUfsCheckBlocks * 4096);
++    if (f != Fault::None) { std::lock_guard<std::mutex> g (b.m.lock); b.m.fault = f; b.m.faultIn = 40; }
++    struct Ops {
++      Bench &b; Memory &d, &c; std::mt19937_64 rng {5}; unsigned olds = 0;
++      Memory &of (bool copied) { return copied ? c : d; }
++      void pick (uint64_t *lba, uint32_t *blocks) { *blocks = 1 + rng () % 64; *lba = rng () % (kDisk - 64); }
++      void fresh (bool copied) { for (uint64_t o = 0; o < kUfsCheckBlocks * 4096ULL; o += 8) { const uint64_t v = ~0ULL; of (copied).write (o, &v, 8); } }
++      bool old (uint64_t lba, uint32_t blocks, uint8_t *to) {
++        b.disk (lba, blocks, to);
++        if (olds++ % 50 == 7) { std::lock_guard<std::mutex> g (b.m.lock); b.m.medium[lba * 4096] ^= 1; }   // live data
++        return true;
++      }
++      bool now (const UfsPiece *p, uint32_t n, bool copied, bool interrupts) {
++        __atomic_store_n (&b.u.interrupts, interrupts, __ATOMIC_RELEASE); b.m.ie = interrupts;
++        Options o = kRead; o.limit = kUfsSlots;
++        return b.u.transfer (of (copied), 0, p, n, o) == kIOReturnSuccess;
++      }
++      const uint8_t *seen (bool copied) { return of (copied).at (0); }
++    } ops = {b, direct, copied};
++    const UfsCheckResult r = ufsCheck (ops, 12, before.data (), after.data ());
++    CHECK (ufsCheckPassed (r) == (f == Fault::None));
++    CHECK (f != Fault::None || (r.changed > 0 && r.same > 5000 && b.m.deepest == kUfsSlots && b.u.stats.copied && b.u.stats.direct));
++    CHECK (f != Fault::WrongPlace || (r.wrong && !r.failed));
++    CHECK (f != Fault::Drop || r.failed);
++  }
++  readUs = 10000000;
++}
++
++// Without an argument everything; with one of 0 1 2 a third of it, so that a script can run the parts side by side.
++int main (int argc, char **argv)
++{
++  setvbuf (stdout, nullptr, _IOLBF, 0);
++  const int part = argc > 1 ? atoi (argv[1]) : -1;
++  auto wanted = [&] (int p) { return part < 0 || part == p; };
++  if (wanted (0)) {
++    storm (true, false, false, 24, 60); storm (false, false, false, 6, 60); storm (true, true, false, 8, 40); storm (true, false, true, 8, 40);
++    puts ("PASS: slots: random reads, writes and flushes of up to 24 threads equal the reference; proved writes; one write at a time");
++  }
++  if (wanted (1)) {
++    faults ();
++    puts ("PASS: slots: 14 faults on reads and writes, copied and not; no false success, no memory given back early, nothing sent after a loss");
++  }
++  if (wanted (2)) {
++    sizes (true); sizes (false);
++    puts ("PASS: slots: sizes, scattered, unaligned and unreachable memory, out of order, with and without interrupts");
++    windows ();
++    puts ("PASS: slots: no write outside the windows, at the first check nor at the doorbell");
++    overlap ();
++    puts ("PASS: slots: overlapping commands kept apart");
++    flushOrder ();
++    puts ("PASS: slots: a flush is never beside a write and covers those before it");
++    proof ();
++    puts ("PASS: slots: a write that reads back wrong is repaired once and reported, twice wrong fails");
++    badLine ();
++    puts ("PASS: slots: an interrupt line that stays on is switched off, polling goes on");
++    world ();
++    puts ("PASS: slots: old and new path never together");
++    selfCheck ();
++    puts ("PASS: slots: the read check passes a good controller with live data, refuses a wrong block and a lost command");
++  }
++}
+diff --git a/tests/UfsSlotsModel.h b/tests/UfsSlotsModel.h
+new file mode 100644
+index 0000000..767cb43
+--- /dev/null
++++ b/tests/UfsSlotsModel.h
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The model of UfsSlots.cpp: the production slot engine (UfsSlots.h) with a UFS host controller and its device in a thread of its own.
++// The model keeps two copies of memory: what the CPU sees and what DMA sees. Only the engine's cache maintenance moves bytes between
++// them, so a missing clean or invalidate shows as wrong data. It completes commands in any order and can fail in the ways of `Fault`.
++#pragma once
++#include <cassert>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <random>
++#include <shared_mutex>
++#include <thread>
++#include <vector>
++#include <atomic>
++
++using IOReturn = uint32_t;
++constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 0xe00002c2, kIOReturnIOError = 0xe00002ca, kIOReturnNotReady = 0xe00002d8;
++#include "../RootTransportLayout.h"
++static constexpr uint32_t kUfsFatalStatus = 0x71880U;
++static void putBe32 (uint8_t *at, uint32_t v) { for (int i = 0; i < 4; ++i) at[i] = uint8_t (v >> (24 - 8 * i)); }
++static uint32_t loadBe32 (const uint8_t *at) { return uint32_t (at[0]) << 24 | uint32_t (at[1]) << 16 | uint32_t (at[2]) << 8 | at[3]; }
++#include "../UfsSlots.h"
++
++#define CHECK(x) do { if (!(x)) { fprintf (stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #x); abort (); } } while (0)
++static uint64_t nowUs () { return uint64_t (std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now ().time_since_epoch ()).count ()); }
++
++enum class Fault { None, Drop, DoorbellOnly, Fatal, Status, Tag, Type, Lun, Residual, Overrun, Sense, Medium, Busy, Full, Attention, WrongData, WrongPlace, NoStop };
++
++constexpr uint64_t kPages = 24576, kPhys = 0x8cb000000ULL, kDisk = 8192, kWindow = 1024, kWindowBlocks = 6000;
++
++struct Model {
++  // Memory. Physical page p holds what the CPU sees in cpu + 4096 p and what DMA sees in ram + 4096 p.
++  std::unique_ptr<uint8_t[]> cpu {new uint8_t[kPages * 4096]()}, ram {new uint8_t[kPages * 4096]()};
++  std::vector<std::atomic<uint8_t>> clean {std::vector<std::atomic<uint8_t>> (kPages)};   // cleaned since it was last handed over
++  std::vector<std::atomic<int>> owned {std::vector<std::atomic<int>> (kPages)};           // in a command the controller has
++  std::vector<uint8_t> medium = std::vector<uint8_t> (kDisk * 4096);
++  std::vector<uint64_t> cached;            // blocks written without FUA since the last flush
++  // Registers.
++  std::atomic<uint32_t> doorbell {0}, is {0}, ie {0}, hce {1}, rsr {1};
++  std::mutex lock;
++  std::condition_variable ring;
++  std::vector<unsigned> order;             // commands with the device
++  bool leaving = false;
++  std::thread device, line;
++  std::function<void ()> handler;
++  std::mt19937_64 rng {1};
++  // What to go wrong with the n-th command from now.
++  Fault fault = Fault::None;
++  int faultIn = -1, faultTimes = 1;
++  unsigned deepest = 0, reorders = 0, commands = 0, writesInFlight = 0, mostWrites = 0;
++  bool slow = false;                       // gather commands before completing some
++  std::atomic<unsigned> gather {0};        // until so many commands were there at once, complete none (but wait at most 20 ms)
++  std::atomic<bool> badLine {false};                    // an interrupt line that never goes quiet
++  std::atomic<uint32_t> spurious {0};
++  uint64_t blindLba = ~0ULL;
++
++  uint8_t *dma (uint64_t phys, uint64_t n) { CHECK (phys >= kPhys && phys - kPhys + n <= kPages * 4096); return ram.get () + (phys - kPhys); }
++  Model () { device = std::thread ([this] { run (); }); line = std::thread ([this] { interrupts (); }); }
++  void end () { { std::lock_guard<std::mutex> g (lock); leaving = true; } ring.notify_all (); if (device.joinable ()) device.join (); if (line.joinable ()) line.join (); }
++  ~Model () { end (); }
++
++  void interrupts ()
++  {
++    for (;;) {
++      { std::lock_guard<std::mutex> g (lock); if (leaving) return; }
++      if (ie.load () && (badLine || (is.load () & ie.load ()))) { if (!(is.load () & 1)) ++spurious; handler (); }
++      else std::this_thread::sleep_for (std::chrono::microseconds (20));
++    }
++  }
++  struct Seen { uint8_t op; uint64_t lba; uint32_t blocks, prds; bool fua; uint8_t *ucd; };
++  Seen decode (unsigned e)
++  {
++    const uint32_t *u = reinterpret_cast<uint32_t *> (dma (kPhys + 32 * e, 32));
++    CHECK ((u[0] >> 28) == 1 && (u[0] & 0x01000000U) && (u[2] & 0xff) == 15);
++    uint8_t *ucd = dma (uint64_t (u[5]) << 32 | u[4], 4096);
++    CHECK (u[6] == ((512U >> 2) | ((512U >> 2) << 16)) && (u[7] >> 16) == 1024U >> 2 && ucd[0] == 1 && ucd[3] == e);
++    Seen s = {ucd[16], loadBe32 (ucd + 18), uint32_t (ucd[23]) << 8 | ucd[24], u[7] & 0xffff, (ucd[17] & 8) != 0, ucd};
++    const unsigned direction = (u[0] >> 25) & 3;
++    CHECK (s.op == 0x28 ? direction == 2 && ucd[1] == 0x40 : s.op == 0x2a ? direction == 1 && ucd[1] == 0x20 : s.op == 0x35 && !direction && !s.prds);
++    uint32_t bytes = 0;
++    const uint32_t *p = reinterpret_cast<uint32_t *> (ucd + 1024);
++    for (uint32_t k = 0; k < s.prds; ++k) { CHECK (p[4 * k + 3] < 131072 && (p[4 * k + 3] & 3) == 3); bytes += p[4 * k + 3] + 1; }
++    CHECK (bytes == s.blocks * 4096 && loadBe32 (ucd + 12) == bytes && s.lba + s.blocks <= kDisk);
++    if (s.op == 0x2a) CHECK (ucd[2] == 0 && s.lba >= kWindow && s.lba + s.blocks <= kWindow + kWindowBlocks);
++    return s;
++  }
++  template <class F> void pages (const Seen &s, F f)
++  {
++    const uint32_t *p = reinterpret_cast<uint32_t *> (s.ucd + 1024);
++    uint32_t at = 0;
++    for (uint32_t k = 0; k < s.prds; ++k) {
++      const uint64_t phys = uint64_t (p[4 * k + 1]) << 32 | p[4 * k];
++      for (uint32_t n = 0; n <= p[4 * k + 3]; n += 4096) f (phys + n, at++);
++    }
++  }
++  // From the doorbell, in the submitting thread.
++  void accept (uint32_t bits)
++  {
++    std::lock_guard<std::mutex> g (lock);
++    if (!hce || !rsr) return;
++    CHECK (__builtin_popcount (bits) == 1 && !(doorbell & bits));
++    const unsigned e = unsigned (__builtin_ctz (bits));
++    const Seen s = decode (e);
++    ++commands;
++    pages (s, [&] (uint64_t phys, uint32_t) {
++      CHECK (clean[(phys - kPhys) / 4096].load ());
++      owned[(phys - kPhys) / 4096].fetch_add (1);
++    });
++    // The rules between commands: no overlap with a write, nothing beside a flush but reads.
++    for (unsigned other : order) {
++      const Seen o = decode (other);
++      if (s.op == 0x2a || o.op == 0x2a) CHECK (s.op == 0x35 || o.op == 0x35 || s.lba + s.blocks <= o.lba || o.lba + o.blocks <= s.lba);
++      CHECK (!(s.op == 0x35 && o.op == 0x2a) && !(s.op == 0x2a && o.op == 0x35));
++    }
++    if (s.op == 0x2a) { if (++writesInFlight > mostWrites) mostWrites = writesInFlight; }
++    order.push_back (e);
++    if (order.size () > deepest) deepest = unsigned (order.size ());
++    doorbell |= bits;
++    ring.notify_all ();
++  }
++  void run ()
++  {
++    std::unique_lock<std::mutex> g (lock);
++    for (;;) {
++      ring.wait (g, [&] { return leaving || !order.empty (); });
++      if (leaving) return;
++      g.unlock ();
++      std::this_thread::sleep_for (std::chrono::microseconds (slow ? 400 : 20));
++      g.lock ();
++      if (const unsigned most = gather) {
++        if (ring.wait_for (g, std::chrono::milliseconds (20), [&] { return leaving || order.size () >= most; })) gather = 0;
++        if (leaving) return;
++      }
++      if (order.empty ()) continue;
++      const size_t pick = rng () % order.size ();
++      if (pick) ++reorders;
++      perform (pick);
++    }
++  }
++  void release (const Seen &s) { pages (s, [&] (uint64_t phys, uint32_t) { owned[(phys - kPhys) / 4096].fetch_sub (1); clean[(phys - kPhys) / 4096].store (0); }); }
++  void perform (size_t pick)
++  {
++    const unsigned e = order[pick];
++    const Seen s = decode (e);
++    Fault f = Fault::None;
++    if (faultIn >= 0 && (fault != Fault::WrongData || s.op == 0x2a) && (fault != Fault::WrongPlace || s.op == 0x28) && faultIn-- == 0) {
++      f = fault;
++      if (--faultTimes > 0) faultIn = 0;
++    }
++    if (f == Fault::Drop || f == Fault::NoStop) { stuck.push_back (e); order.erase (order.begin () + long (pick)); return; }
++    if (f == Fault::Fatal) { is |= 0x20000; stuck.push_back (e); order.erase (order.begin () + long (pick)); return; }
++    if (f == Fault::DoorbellOnly) { stuck.push_back (e); order.erase (order.begin () + long (pick)); doorbell &= ~(1U << e); return; }
++    uint8_t rsp[512] = {}, status = 0;
++    rsp[0] = 0x21; rsp[2] = s.ucd[2]; rsp[3] = s.ucd[3];
++    auto sense = [&] (uint8_t key) { rsp[7] = 2; rsp[11] = 20; rsp[33] = 18; rsp[34] = 0x70; rsp[36] = key; };
++    bool act = true;
++    switch (f) {
++    case Fault::Status: status = 7; act = false; break;
++    case Fault::Tag: rsp[3] ^= 2; break;
++    case Fault::Type: rsp[0] = 0x3f; break;
++    case Fault::Lun: rsp[2] ^= 1; break;
++    case Fault::Residual: putBe32 (rsp + 12, 4096); break;
++    case Fault::Overrun: rsp[1] = 0x40; break;
++    case Fault::Sense: rsp[11] = 2; rsp[33] = 18; break;
++    case Fault::Medium: sense (3); act = false; break;
++    case Fault::Busy: rsp[7] = 8; act = false; break;
++    case Fault::Full: rsp[7] = 0x28; act = false; break;
++    case Fault::Attention: sense (6); act = false; break;
++    default: break;
++    }
++    if (act && s.op == 0x35) cached.clear ();
++    if (act && s.op != 0x35) pages (s, [&] (uint64_t phys, uint32_t n) {
++      const uint64_t lba = s.lba + n + (f == Fault::WrongPlace ? 1 : 0);
++      if (s.op == 0x28) memcpy (dma (phys, 4096), &medium[lba % kDisk * 4096], 4096);
++      else { memcpy (&medium[lba * 4096], dma (phys, 4096), 4096); if (!s.fua) cached.push_back (lba); if (f == Fault::WrongData && !n) medium[lba * 4096 + 77] ^= 1; }
++    });
++    memcpy (s.ucd + 512, rsp, 512);
++    if (s.op == 0x2a) --writesInFlight;
++    release (s);
++    order.erase (order.begin () + long (pick));
++    __atomic_store_n (reinterpret_cast<uint32_t *> (dma (kPhys + 32 * e + 8, 4)), uint32_t (status), __ATOMIC_RELEASE);
++    doorbell &= ~(1U << e);
++    is |= 1;
++  }
++  std::vector<unsigned> stuck;
++  // The controller switched off: it lets go of everything.
++  bool off ()
++  {
++    std::lock_guard<std::mutex> g (lock);
++    if (fault == Fault::NoStop) return false;
++    hce = 0; rsr = 0; doorbell = 0;
++    for (unsigned e : order) release (decode (e));
++    for (unsigned e : stuck) release (decode (e));
++    order.clear (); stuck.clear (); writesInFlight = 0;
++    return true;
++  }
++};
++
++static Model *model;
++static std::atomic<uint32_t> readUs {10000000};
++struct Died {};
++
++struct Port {
++  std::mutex pool, one, proofLock;
++  std::condition_variable_any poolEvent;
++  // A shared lock that lets a waiting writer in, as the kernel's does.
++  std::mutex gate; std::condition_variable gateEvent; int inside = 0, flushing = 0;
++  std::mutex wakeLock[kUfsSlots]; std::condition_variable wakeEvent[kUfsSlots];
++  std::unique_ptr<uint8_t[]> proof {new uint8_t[131072]};
++  std::atomic<int> failures {0}, mismatches {0};
++  uint32_t reason = 0;
++
++  uint32_t reg (unsigned o) { return o == 0x58 ? model->doorbell.load () : o == 0x20 ? model->is.load () : o == 0x34 ? model->hce.load () : 0; }
++  void regWrite (unsigned o, uint32_t v)
++  {
++    if (o == 0x58) model->accept (v);
++    else if (o == 0x20) model->is &= ~v;
++    else if (o == 0x24) model->ie = v;
++  }
++  uint64_t now () { return nowUs (); }
++  uint64_t after (uint32_t us) { const uint32_t most = readUs.load (); return nowUs () + (us < most ? us : most); }
++  void delay (uint32_t us) { std::this_thread::sleep_for (std::chrono::microseconds (us)); }
++  uint64_t physOf (const void *p) { const uint64_t at = uint64_t (static_cast<const uint8_t *> (p) - model->cpu.get ()); CHECK (at < kPages * 4096); return kPhys + at; }
++  void clean (const void *p, size_t n) { cleanPhys (physOf (p) & ~63ULL, (n + 63) & ~size_t (63)); }
++  void invalidate (const void *p, size_t n) { CHECK (!(physOf (p) & 63)); invalidatePhys (physOf (p), (n + 63) & ~size_t (63)); }
++  void cleanPhys (uint64_t phys, uint64_t n)
++  {
++    for (uint64_t at = (phys - kPhys) / 4096; at <= (phys - kPhys + n - 1) / 4096; ++at) model->clean[at].store (1);
++    move (model->ram.get () + (phys - kPhys), model->cpu.get () + (phys - kPhys), n);
++  }
++  void invalidatePhys (uint64_t phys, uint64_t n) { move (model->cpu.get () + (phys - kPhys), model->ram.get () + (phys - kPhys), n); }
++  // The request list is polled while the controller writes it: word by word, as memory really behaves.
++  static void move (uint8_t *to, const uint8_t *from, uint64_t n)
++  {
++    if (n > 64) { memcpy (to, from, n); return; }
++    for (uint64_t k = 0; k < n; k += 4)
++      __atomic_store_n (reinterpret_cast<uint32_t *> (to + k), __atomic_load_n (reinterpret_cast<const uint32_t *> (from + k), __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++  }
++  bool reachable (uint64_t phys, uint64_t n) { return phys >= kPhys && phys - kPhys + n <= kPages * 4096; }
++  void lock () { pool.lock (); }
++  void unlock () { pool.unlock (); }
++  void sleep () { poolEvent.wait (pool); }
++  void wakeAll () { poolEvent.notify_all (); }
++  void writersEnter () { std::unique_lock<std::mutex> g (gate); gateEvent.wait (g, [&] { return !flushing; }); ++inside; }
++  void writersLeave () { std::lock_guard<std::mutex> g (gate); --inside; gateEvent.notify_all (); }
++  void flushEnter () { std::unique_lock<std::mutex> g (gate); gateEvent.wait (g, [&] { return !flushing; }); flushing = 1; gateEvent.wait (g, [&] { return !inside; }); }
++  void flushLeave () { std::lock_guard<std::mutex> g (gate); flushing = 0; gateEvent.notify_all (); }
++  void oneEnter () { one.lock (); }
++  void oneLeave () { one.unlock (); }
++  uint8_t *proofEnter () { proofLock.lock (); return proof.get (); }
++  void proofLeave () { proofLock.unlock (); }
++  void pause (unsigned s, uint32_t bit, uint64_t, bool interrupts)
++  {
++    std::unique_lock<std::mutex> g (wakeLock[s]);
++    if (!(reg (0x58) & bit)) { g.unlock (); std::this_thread::sleep_for (std::chrono::microseconds (20)); return; }
++    wakeEvent[s].wait_for (g, std::chrono::microseconds (interrupts ? 1000 : 50));
++  }
++  void wake (unsigned s) { CHECK (s < kUfsSlots); std::lock_guard<std::mutex> g (wakeLock[s]); wakeEvent[s].notify_all (); }
++  bool window (uint64_t lba, uint32_t blocks) { return lba >= kWindow && lba - kWindow < kWindowBlocks && blocks <= kWindowBlocks - (lba - kWindow); }
++  void failed (uint32_t why, uint64_t, uint32_t, bool) { ++failures; reason = why; }
++  // Stopping takes a while, in which the controller still owns everything it was given.
++  bool stop () { std::this_thread::sleep_for (std::chrono::milliseconds (3)); return model->off (); }
++  [[noreturn]] void die (const char *) { throw Died (); }
++  void mismatch (uint64_t, uint32_t) { ++mismatches; }
++};
++
++// Request memory: pages scattered over physical memory; `skew` makes every page unaligned.
++struct Memory {
++  std::vector<uint32_t> page;
++  uint64_t skew = 0;
++  bool foreign = false;                    // pages the controller cannot reach
++  uint8_t *at (uint64_t o) { o += skew; return model->cpu.get () + uint64_t (page[o / 4096]) * 4096 + o % 4096; }
++  uint64_t segment (uint64_t o, uint64_t *length)
++  {
++    o += skew;
++    uint64_t k = o / 4096, n = 4096 - o % 4096;
++    for (uint64_t j = k; j + 1 < page.size () && page[j + 1] == page[j] + 1; ++j) n += 4096;
++    *length = n;
++    return (foreign ? 0x100000000000ULL : kPhys) + uint64_t (page[k]) * 4096 + o % 4096;
++  }
++  template <class F> uint64_t each (uint64_t o, uint64_t n, F f) { for (uint64_t d = 0; d < n;) { uint64_t c = 4096 - (o + d + skew) % 4096; if (c > n - d) c = n - d; f (at (o + d), d, c); d += c; } return n; }
++  uint64_t read (uint64_t o, void *to, uint64_t n) { return each (o, n, [&] (uint8_t *p, uint64_t d, uint64_t c) { memcpy (static_cast<uint8_t *> (to) + d, p, c); }); }
++  uint64_t write (uint64_t o, const void *from, uint64_t n) { return each (o, n, [&] (uint8_t *p, uint64_t d, uint64_t c) { memcpy (p, static_cast<const uint8_t *> (from) + d, c); }); }
++  bool same (uint64_t o, const void *data, uint64_t n) { bool ok = true; each (o, n, [&] (uint8_t *p, uint64_t d, uint64_t c) { ok = ok && !memcmp (p, static_cast<const uint8_t *> (data) + d, c); }); return ok; }
++};
++
++struct Bench {
++  Model m;
++  UfsSlots<Port> u;
++  uint32_t nextPage = 1;
++  std::mt19937_64 rng {7};
++  ~Bench () { m.end (); }   // the controller first: its thread still calls the slots
++  Bench (bool interrupts = true)
++  {
++    model = &m;
++    u.list = m.cpu.get ();
++    for (UfsSlot &s : u.slot) {
++      s.ucd = m.cpu.get () + uint64_t (nextPage) * 4096;
++      s.ucdPhys = kPhys + uint64_t (nextPage++) * 4096;
++      s.bounce = m.cpu.get () + uint64_t (nextPage) * 4096;
++      for (uint64_t &p : s.bouncePhys) p = kPhys + uint64_t (nextPage++) * 4096;
++    }
++    std::mt19937_64 fill {3};
++    for (size_t k = 0; k < m.medium.size (); k += 8) { const uint64_t v = fill (); memcpy (&m.medium[k], &v, 8); }
++    m.handler = [this] { u.interrupt (); };
++    if (interrupts) { __atomic_store_n (&u.interrupts, 1, __ATOMIC_RELEASE); m.ie = 1; }
++  }
++  Memory memory (uint32_t blocks, uint64_t skew = 0)
++  {
++    Memory out;
++    out.skew = skew;
++    CHECK (nextPage + blocks + 1 < kPages);
++    for (uint32_t k = 0; k < blocks + (skew ? 1 : 0); ++k) out.page.push_back (nextPage++);
++    // Break it up: runs of random length in random order.
++    for (size_t k = 0; k + 1 < out.page.size (); ++k) if (rng () % 3 == 0) std::swap (out.page[k], out.page[rng () % out.page.size ()]);
++    return out;
++  }
++  void idle (Memory &mem) { for (uint32_t p : mem.page) CHECK (m.owned[p].load () == 0); }
++  void disk (uint64_t lba, uint32_t blocks, uint8_t *to) { std::lock_guard<std::mutex> g (m.lock); memcpy (to, &m.medium[lba * 4096], blocks * 4096ULL); }
++};
++using Options = UfsSlots<Port>::Options;
++constexpr Options kRead = {false, false, false, false, true, 8}, kWrite = {true, true, false, false, true, 8};
++
++static void fillRandom (Memory &mem, uint32_t blocks, std::mt19937_64 &rng) { for (uint64_t o = 0; o < blocks * 4096ULL; o += 8) { const uint64_t v = rng (); mem.write (o, &v, 8); } }

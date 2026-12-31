@@ -1,0 +1,55 @@
+diff --git a/RootLayout.h b/RootLayout.h
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -105,7 +105,7 @@
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  static const char wanted[] = "unixnu";
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -39,7 +39,7 @@
+   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+   entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
+-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
++  for(unsigned i=0;i<6;++i)entries[56+2*i]="unixnu"[i];
+   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
+   for(unsigned i=0;i<2;++i) {
+     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+@@ -68,6 +68,18 @@
+   expect([]{put64(entries+32,1);},false,0);
+   expect([]{put64(entries+40,UINT64_MAX);},false,0);
+   expect([]{entries[0]=0;},false,0);
++  // Android's userdata alone is refused, also with a valid root manifest in it.
++  auto name=[](unsigned slot,const char *text){for(unsigned i=0;i<36;++i)entries[slot*128+56+2*i]=i<strlen(text)?uint8_t(text[i]):0;};
++  expect([&]{name(0,"userdata");},false,0);
++  expect([&]{name(0,"unixnu_b");},false,0);
++  {
++    // Beside Android's userdata, only unixnu is taken: the split layout of the 256 GB unit.
++    fixture();name(0,"userdata");put64(entries+32,3613096);put64(entries+40,34670335);
++    entries[128]=1;entries[128+16]=3;name(1,"unixnu");put64(entries+128+32,34670336);put64(entries+128+40,60884986);
++    userdata=34670336;put64(header+32,60884991);put64(header+48,60884986);checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.userdataFirst==34670336 && layout.userdataLast==60884986 && layout.manifestStatus==0);
++  }
+   expect([]{memcpy(entries+128,entries,128);},false,0);
+   expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0);
+   expect([]{failRead=true;},false,0);
+diff --git a/tests/root_path_fixture.py b/tests/root_path_fixture.py
+--- a/tests/root_path_fixture.py
++++ b/tests/root_path_fixture.py
+@@ -58,7 +58,7 @@
+     disk[8*4096:9*4096]=header
+     entries=bytearray(4096);entries[:16]=uuid.UUID('dd59ac14-13f5-4d77-801d-2e20bf564099').bytes_le
+     entries[16:32]=uuid.UUID('d6ad4e45-9ddb-4cce-9827-4c3fd6b9da5a').bytes_le
+-    struct.pack_into('<QQ',entries,32,8,506);entries[56:74]='userdata\0'.encode('utf-16-le')
++    struct.pack_into('<QQ',entries,32,8,506);entries[56:74]='unixnu\0\0\0'.encode('utf-16-le')
+     gpt=bytearray(4096);gpt[:8]=b'EFI PART';struct.pack_into('<IIIIQQQQ',gpt,8,0x10000,92,0,0,1,511,6,506)
+     gpt[56:72]=uuid.UUID('f8a8d015-0f98-4800-9c74-b023ca44099f').bytes_le
+     struct.pack_into('<QIII',gpt,72,2,32,128,zlib.crc32(entries));struct.pack_into('<I',gpt,16,zlib.crc32(gpt[:92]))

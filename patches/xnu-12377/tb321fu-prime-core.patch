@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB321FU Port <tb321fu@local>
+Date: Fri, 25 Dec 2026 15:00:00 +0100
+Subject: [PATCH] sched: busy threads move to the prime core when it rests
+
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -3199,6 +3199,25 @@
+ 
+ #endif /* !SCHED_TEST_HARNESS */
+ 
++/*
++ * TB321FU: at the end of its quantum a thread leaves its core if a prime core rests (see choose_processor). Never in between, so that
++ * short work stays where its caches are.
++ */
++extern uint32_t tb321fu_prime_mode;
++
++static bool
++sched_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
++{
++	const uint64_t prime = 0x80ull;
++	if (__probable(os_atomic_load(&tb321fu_prime_mode, relaxed) == 0) || !(reason & AST_QUANTUM) ||
++	    bit_test(prime, processor->cpu_id) || thread->sched_pri >= BASEPRI_RTQUEUES ||
++	    thread->sched_pri <= MAXPRI_THROTTLE || thread->bound_processor != PROCESSOR_NULL) {
++		return false;
++	}
++	processor_set_t pset = processor->processor_set;
++	return (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & prime) != 0;
++}
++
+ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.sched_name                                     = "clutch",
+ 	.init                                           = sched_clutch_init,
+@@ -3219,8 +3238,8 @@
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.multiple_psets_enabled                         = TRUE,
+-	.avoid_processor_enabled                        = FALSE,
+-	.thread_avoid_processor                         = NULL,
++	.avoid_processor_enabled                        = TRUE,
++	.thread_avoid_processor                         = sched_clutch_thread_avoid_processor,
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+ 	.cpu_init_completed                             = NULL,
+ 	.thread_eligible_for_pset                       = NULL,
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5085,6 +5085,13 @@
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT */
++/* TB321FU: 0 all cores alike, 1 busy threads move to the prime core, 2 the user interface's threads also wake there. Set in Display.cpp. */
++#define TB321FU_PRIME_CPUS 0x80ull
++uint32_t tb321fu_prime_mode;
++/* Until when the other resting cores leave a thread alone that was given to the prime core; how often one was given, and left alone. */
++static uint64_t tb321fu_prime_until;
++uint32_t tb321fu_prime_given, tb321fu_prime_left;
++
+ /*
+  *	choose_processor:
+  *
+@@ -5110,6 +5117,24 @@
+ 	assert3u(thread->sched_pri, <=, MAXPRI);
+ 
+ 	/*
++	 * TB321FU: core 7 (Cortex-X4) is the fastest one, but every core counts as equal here and a thread stays where it last ran. A thread that
++	 * just used up its quantum elsewhere (sched_clutch_thread_avoid_processor) goes to a resting prime core; with mode 2, so do waking
++	 * threads of the user interface.
++	 */
++	const uint32_t prime_mode = os_atomic_load(&tb321fu_prime_mode, relaxed);
++	if (__improbable(prime_mode != 0) && thread->sched_pri < BASEPRI_RTQUEUES &&
++	    ((options != NULL && (*options & SCHED_REBALANCE)) || (prime_mode >= 2 && thread->sched_pri >= BASEPRI_FOREGROUND))) {
++		const uint64_t prime_idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & TB321FU_PRIME_CPUS;
++		if (prime_idle != 0) {
++			uint64_t wait;
++			nanoseconds_to_absolutetime(300 * NSEC_PER_USEC, &wait);
++			os_atomic_store(&tb321fu_prime_until, mach_absolute_time() + wait, relaxed);
++			tb321fu_prime_given++;
++			return processor_array[lsb_first(prime_idle)];
++		}
++	}
++
++	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
+ 	 * if the hint is for a processor in an invalid state, discard
+@@ -6543,6 +6568,16 @@
+ 			break;
+ 		}
+ 
++		/*
++		 * TB321FU: the queue is shared, and a core that naps in WFE sees every unlock. Without this it takes the thread that was just given to the
++		 * prime core before that one is awake. The prime core has been signalled, and every further thread signals a core of its own.
++		 */
++		if (__improbable(ctime < os_atomic_load(&tb321fu_prime_until, relaxed)) && !(TB321FU_PRIME_CPUS >> processor->cpu_id & 1) &&
++		    SCHED(processor_runq_count)(processor) == 1) {
++			tb321fu_prime_left++;
++			continue;
++		}
++
+ 		if (!SCHED(processor_queue_empty)(processor)) {
+ #if CONFIG_SCHED_SMT
+ 			/* Secondary SMT processors respond to directed wakeups

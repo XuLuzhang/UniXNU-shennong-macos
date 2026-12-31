@@ -1,0 +1,74 @@
+SPDX-License-Identifier: APSL-2.0
+Memory below the window that the board names is adopted too; device mappings below the window stay strict.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -675,6 +675,16 @@
+ 	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
+ 		return;
+ 	}
++	/* TB321FU: runs the board names because the loader's map does not call them free although they are, once the firmware is gone.
++	 * memory-outside=1 takes only the loader's runs, 2 (or nothing) these too. */
++	const uint8_t *board = NULL;
++	unsigned int board_size = 0;
++	if (wanted == 1 && PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted))) {
++		board = NULL;
++	} else if (SecureDTGetProperty(chosen, "tb321fu-memory-outside", (void const **)&board, &board_size) != kSuccess) {
++		board = NULL;
++		board_size = 0;
++	}
+ 	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
+ 		reserved = NULL;
+ 		reserved_size = 0;
+@@ -685,6 +695,15 @@
+ 		}
+ 		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+ 	}
++	for (unsigned int i = 0; arm_vm_outside_pair(board, board_size, i, &base, &end); i++) {
++		bool apart = end > base && base >= gDramBase && end <= gPhysBase;
++		for (unsigned int j = 0; j < arm_vm_outside_count; j++) {
++			apart = apart && (end <= arm_vm_outside_table[j].base || base >= arm_vm_outside_table[j].end);
++		}
++		if (apart) {
++			arm_vm_outside_add(base, end, reserved, reserved_size, 0);
++		}
++	}
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+ 		high = MAX(high, arm_vm_outside_table[i].end);
+@@ -704,6 +723,18 @@
+ 	}
+ 	arm_vm_outside_base = low;
+ 	arm_vm_outside_end = high;
++}
++
++/* Whether [pa, pa + length) lies in one run of the memory outside the span: a driver may let its device reach it. */
++bool
++ml_outside_memory_covers(uint64_t pa, uint64_t length)
++{
++	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
++		if (pa >= arm_vm_outside_table[i].base && pa < arm_vm_outside_table[i].end) {
++			return length <= arm_vm_outside_table[i].end - pa;
++		}
++	}
++	return false;
+ }
+ 
+ /* The runs of memory outside the span, in the order the loader listed them; false past the last. */
+
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -367,7 +367,12 @@
+  */
+ #include <stdint.h>
+ extern uint64_t                 gDramBase, gDramSize;
+-#define is_dram_addr(addr)      (((uint64_t)(addr) - gDramBase) < gDramSize)
++/* TB321FU: the DRAM of the device tree begins far below the window, for the memory adopted there. The firmware's shared memory lies in
++ * between and keeps the strict device mappings it always had; the adopted runs are ordinary memory: as device memory a cleared
++ * write-combined buffer (every window's) ends in an alignment fault. */
++extern _Bool ml_outside_memory_covers(uint64_t pa, uint64_t length);
++#define is_dram_addr(addr)      ((((uint64_t)(addr) - gDramBase) < gDramSize) && \
++	(((uint64_t)(addr) >= gPhysBase) || ml_outside_memory_covers((uint64_t)(addr), 1)))
+ 
+ #endif /* MACH_KERNEL_PRIVATE */
+ 

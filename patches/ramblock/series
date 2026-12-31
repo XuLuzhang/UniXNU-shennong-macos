@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+0001-tb321fu-store-write-through.patch
+0002-tb321fu-store-stops-the-boot.patch
+0003-tb321fu-data-extension.patch
+0004-tb321fu-parallel-store.patch

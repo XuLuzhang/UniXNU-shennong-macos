@@ -1,0 +1,31 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -4,6 +4,7 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+ #include <libkern/crypto/sha2.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
+@@ -1994,6 +1995,19 @@
+ {
+   if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {
+     return false;
++  }
++  // The built-in storage. Without the location DiskArbitration takes these disks for external ones: at its start it lets go of the App
++  // cryptex that the kernel mounted hidden, mounts it again at /Volumes after the login, and the Finder shows both system disks.
++  if (OSDictionary *protocol = OSDictionary::withCapacity (2)) {
++    OSString *place = OSString::withCString (kIOPropertyInternalKey);
++    OSString *link = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
++    if (place && link && protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, place) &&
++        protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, link)) {
++      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
++    }
++    OSSafeReleaseNULL (link);
++    OSSafeReleaseNULL (place);
++    protocol->release ();
+   }
+   online = true;
+   registerService ();

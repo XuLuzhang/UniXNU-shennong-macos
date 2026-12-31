@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+0001-tb321fu-mmio-single-access.patch
+0002-tb321fu-host-checks.patch
+0003-tb321fu-probe-readout.patch
+0004-tb321fu-host-lock-busy.patch
+0005-tb321fu-unixnu-partition.patch
+0006-tb321fu-dpu-scanout.patch
+0007-tb321fu-data-extension.patch
+0008-tb321fu-slots.patch
+0009-tb321fu-internal-disks.patch

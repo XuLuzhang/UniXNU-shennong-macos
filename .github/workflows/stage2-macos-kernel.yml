@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-name: Stage 2a macOS 27.3 Kernel & Payload (shennong)
+name: Stage 2a/2b macOS 27.3 Kernel & Payload (shennong)
 
 on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner pool (switch to macos-26-intel if macos-26 arm64 is congested)"
+        description: "macOS runner pool (macos-26 or macos-26-intel)"
         type: choice
         default: macos-26
         options:
@@ -63,7 +63,7 @@ jobs:
             echo "Applied $p"
           done
 
-      - name: Install macOS build tools & age
+      - name: Install macOS build tools, LLVM binutils & age
         env:
           AGE_VERSION: 1.4.0
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -76,36 +76,43 @@ jobs:
           command -v cmake >/dev/null || pkgs+=(cmake)
           command -v ninja >/dev/null || pkgs+=(ninja)
           command -v unifdef >/dev/null || pkgs+=(unifdef)
+          brew --prefix openssl@3 >/dev/null 2>&1 || pkgs+=(openssl@3)
+          if [ "$(uname -m)" = "arm64" ]; then
+            pkgs+=(llvm)
+          fi
           if [ "${#pkgs[@]}" -gt 0 ]; then
-            echo "Installing missing lightweight tools: ${pkgs[*]}"
+            echo "Installing tools: ${pkgs[*]}"
             brew install "${pkgs[@]}"
           fi
           if ! command -v unifdef >/dev/null && brew --prefix unifdef >/dev/null 2>&1; then
             export PATH="$(brew --prefix unifdef)/bin:$PATH"
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
-          which dtc mformat mcopy cmake ninja unifdef
-          case "$(uname -m)" in
-            arm64)
-              archive="age-v${AGE_VERSION}-darwin-arm64.tar.gz"
-              sha="4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"
-              ;;
-            x86_64)
-              archive="age-v${AGE_VERSION}-darwin-amd64.tar.gz"
-              sha="1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade"
-              ;;
-            *)
-              echo "Unsupported arch: $(uname -m)" >&2
-              exit 1
-              ;;
-          esac
+          if [ "$(uname -m)" = "arm64" ]; then
+            export PATH="$(brew --prefix llvm)/bin:$PATH"
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            archive="age-v${AGE_VERSION}-darwin-arm64.tar.gz"
+            sha="4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876"
+          else
+            mkdir -p "$RUNNER_TEMP/llvm"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJ -C "$RUNNER_TEMP/llvm" --strip-components=1 \
+                  '*/bin/llvm-objcopy' '*/bin/llvm-objdump' '*/bin/llvm-nm' '*/bin/llvm-ar' '*/lib/*.dylib'
+            export PATH="$RUNNER_TEMP/llvm/bin:$PATH"
+            echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+            archive="age-v${AGE_VERSION}-darwin-amd64.tar.gz"
+            sha="1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade"
+          fi
+          which dtc mformat mcopy cmake ninja unifdef llvm-objcopy llvm-objdump llvm-nm
+          llvm-objcopy --version
+          brew --prefix openssl@3
           curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/$archive"
           echo "$sha  $RUNNER_TEMP/$archive" | shasum -a 256 -c
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/age/age" --version
 
-      - name: Fetch UniXNU sources & build macOS 27.3 XNU kernel
+      - name: Fetch UniXNU sources & build macOS 27.3 XNU kernel + UFS SourceStorage
         working-directory: UniXNU
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -113,9 +120,10 @@ jobs:
           set -euo pipefail
           ./unixnu defconfig shennong_macos_defconfig -D ../device --os "$OS_PROFILE"
           ./unixnu fetch -D ../device --os "$OS_PROFILE"
+          ./unixnu fetch ShengUfsPort -D ../device --os "$OS_PROFILE"
           ./unixnu build kernel -D ../device --os "$OS_PROFILE"
 
-      - name: Build Stage 2a RAM payload (DBKLZMA1 compact FAT)
+      - name: Build Stage 2b RAM payload (DBKLZMA1 compact FAT + root policies)
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -145,12 +153,13 @@ jobs:
           MTOOLS_SKIP_CHECK=1 mdir -i "$COMPACT" ::/EFI/UniXNU ::/EFI/UniXNU/Payloads
           cp "$work/kernel/kernel.macho" ../out/stage2a/kernel.macho
           cp "$work/kernel/kernel.json" ../out/stage2a/kernel.json
+          cp "$work/tree/build/tb321fu-source-storage/report.json" ../out/stage2a/source-storage.json
           cd ../out/stage2a
-          shasum -a 256 payload-lzma.img kernel.lzma kernel.macho kernel.json
-          for f in payload-lzma.img kernel.lzma kernel.macho kernel.json; do
+          shasum -a 256 payload-lzma.img kernel.lzma kernel.macho kernel.json source-storage.json
+          for f in payload-lzma.img kernel.lzma kernel.macho kernel.json source-storage.json; do
             age -R "$GITHUB_WORKSPACE/device/.github/age-recipients" -o "$f.age" "$f"
           done
-          shasum -a 256 payload-lzma.img.age kernel.lzma.age kernel.macho.age kernel.json.age > SHA256SUMS
+          shasum -a 256 payload-lzma.img.age kernel.lzma.age kernel.macho.age kernel.json.age source-storage.json.age > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload build logs
@@ -162,7 +171,7 @@ jobs:
           if-no-files-found: ignore
           path: UniXNU/out/shennong/*/*/logs/
 
-      - name: Upload age-encrypted Stage 2a artifacts
+      - name: Upload age-encrypted Stage 2a/2b artifacts
         uses: actions/upload-artifact@v4
         with:
           name: shennong-stage2a-macos-${{ github.sha }}
@@ -173,4 +182,5 @@ jobs:
             out/stage2a/kernel.lzma.age
             out/stage2a/kernel.macho.age
             out/stage2a/kernel.json.age
+            out/stage2a/source-storage.json.age
             out/stage2a/SHA256SUMS
