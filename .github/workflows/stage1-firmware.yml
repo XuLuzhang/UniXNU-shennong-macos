@@ -77,13 +77,13 @@ jobs:
             ln -sf "$(command -v "$tool")" "$GITHUB_WORKSPACE/clang-bin/$tool"
           done
           export CLANG_BIN="$GITHUB_WORKSPACE/clang-bin"
+          export UNIXNU_EDK2="$GITHUB_WORKSPACE/uefi-sheng/Mu_Basecore"
+          printf '[[source]]\nkind = "refer"\nname = "edk2"\nlocal = "%s"\n' "$UNIXNU_EDK2" > "$GITHUB_WORKSPACE/device/local.toml"
           cd UniXNU
           ./unixnu defconfig shennong_macos_defconfig -D ../device --os macos-27.3-26C5035r
           ./unixnu fetch sm8650 XnuPrelink -D ../device --os macos-27.3-26C5035r
           ./unixnu build firmware \
             --uefi "$GITHUB_WORKSPACE/uefi-sheng" \
-            --edk2 "$GITHUB_WORKSPACE/uefi-sheng/Mu_Basecore" \
-            --clang-bin "$CLANG_BIN" \
             --local-module "DarwinBoot=$GITHUB_WORKSPACE/out/DarwinBoot" \
             --target DEBUG \
             -D ../device --os macos-27.3-26C5035r
@@ -101,6 +101,15 @@ jobs:
           cd "$GITHUB_WORKSPACE/out/firmware"
           sha256sum SILICIUM_UEFI.fd BootShim.bin > SHA256SUMS
           cat SHA256SUMS
+
+      - name: Upload Stage 1 build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shennong-stage1-logs-${{ github.sha }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: UniXNU/out/shennong/*/*/logs/
 
       - name: Upload Stage 1 open-source UEFI artifacts
         uses: actions/upload-artifact@v4
