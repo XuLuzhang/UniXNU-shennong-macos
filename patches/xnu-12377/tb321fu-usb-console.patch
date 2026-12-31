@@ -1327,14 +1327,14 @@ index 0000000..16e5ae1
 +	return n;
 +}
 +
-+extern void boot_log_panic(void) __attribute__((weak_import));
++void boot_log_panic(void); __attribute__((weak)) void boot_log_panic(void) {}
 +
 +/* The cable first, then the store: the message of a crash without a cable is in kern.tb321fu_prev_log after the next start. */
 +void
 +tb321fu_usb_console_panic_drain(void)
 +{
 +	usb_panic_drain();
-+	if (&boot_log_panic) boot_log_panic();
++	boot_log_panic();
 +}
 +
 +static bool
